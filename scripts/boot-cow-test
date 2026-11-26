@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Internal boot helper for the standalone CoW runners.
+set -euo pipefail
+mode=$1
+kernel=$(realpath -e "$2")
+harness=$(realpath -e "$3")
+log=$4
+busybox=$(realpath -e "${BUSYBOX:-/bin/busybox}")
+qemu=${QEMU:-qemu-system-x86_64}
+cmdline='console=ttyS0,115200 panic=-1 oops=panic panic_on_warn=1'
+test_bin=cow-selftest
+case "$mode" in
+    k1)
+        machine=(-machine pc,accel=tcg -cpu max -smp 2 -m 384)
+        ;;
+    mm)
+        machine=(-no-user-config -machine pc,accel=tcg -cpu max -m 512M
+            -smp 2,sockets=2,cores=1,threads=1
+            -object memory-backend-ram,id=ram0,size=256M
+            -object memory-backend-ram,id=ram1,size=256M
+            -numa node,nodeid=0,cpus=0,memdev=ram0
+            -numa node,nodeid=1,cpus=1,memdev=ram1)
+        cmdline+=' zram.num_devices=1 thp_anon=64K:madvise;2M:inherit'
+        ;;
+    kvm)
+        machine=(-no-user-config -machine pc,accel=kvm -cpu host -smp 2 -m 384)
+        test_bin=cow-kvm
+        ;;
+    *) echo "Unknown test boot mode: $mode" >&2; exit 2 ;;
+esac
+mkdir -p "$(dirname "$log")"
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+root="$stage/root"
+mkdir -p "$root"/{bin,dev,proc,sys,tmp}
+install -m 0755 "$busybox" "$root/bin/busybox"
+ln -s busybox "$root/bin/sh"
+install -m 0755 "$harness" "$root/bin/$test_bin"
+printf '%s\n' "$mode" >"$root/test-mode"
+cat >"$root/init" <<'INIT'
+#!/bin/sh
+PATH=/bin
+export PATH
+bb=/bin/busybox
+IFS= read -r mode </test-mode || exit 1
+$bb mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+$bb mount -t proc proc /proc && $bb mount -t sysfs sysfs /sys && $bb mount -t tmpfs tmpfs /tmp || exit 1
+if [ -d /sys/kernel/debug ]; then $bb mount -t debugfs debugfs /sys/kernel/debug || exit 1; fi
+# Leave global fault probabilities at zero. The selftest arms its own task's fail-nth counter.
+for subsystem in failslab fail_page_alloc; do
+    filter=/sys/kernel/debug/$subsystem/ignore-gfp-wait
+    if [ -e "$filter" ]; then echo N >"$filter" || exit 1; fi
+done
+if [ -e /sys/kernel/debug/fail_page_alloc/min-order ]; then
+    echo 0 >/sys/kernel/debug/fail_page_alloc/min-order || exit 1
+fi
+$bb uname -r
+if [ -r /sys/kernel/smolvm_cow/abi ]; then $bb cat /sys/kernel/smolvm_cow/abi; fi
+
+setup_mm() {
+    if ! IFS= read -r nodes </sys/devices/system/node/online || [ "$nodes" != 0-1 ]; then
+        echo "MM tests require two online NUMA nodes"
+        return 1
+    fi
+    echo "SMOLVM_COW_MM_NODES=$nodes"
+    if [ ! -b /dev/zram0 ]; then
+        echo "MM tests require the guest's /dev/zram0 swap device"
+        return 1
+    fi
+    echo "$((256 * 1024 * 1024))" >/sys/block/zram0/disksize &&
+        $bb mkswap /dev/zram0 && $bb swapon /dev/zram0 && $bb cat /proc/swaps
+}
+
+marker=SMOLVM_COW_EXTENDED
+case "$mode" in
+    k1)
+        marker=SMOLVM_COW_K1
+        /bin/cow-selftest
+        ;;
+    mm)
+        setup_mm
+        echo "SMOLVM_COW_MM_SETUP=$?"
+        /bin/cow-selftest --extended-mm
+        ;;
+    kvm) /bin/cow-kvm ;;
+esac
+status=$?
+if tainted=$("$bb" cat /proc/sys/kernel/tainted); then echo "${marker}_TAINTED=$tainted"; fi
+echo "${marker}_RESULT=$status"
+$bb poweroff -f
+INIT
+chmod +x "$root/init"
+(cd "$root" && find . -print0 | LC_ALL=C sort -z | cpio --quiet --null -o -H newc --owner=0:0) | gzip -n >"$stage/initramfs.cpio.gz"
+extra=()
+if [[ -n ${QEMU_BIOS:-} ]]; then extra+=(-bios "$QEMU_BIOS"); fi
+if [[ -n ${QEMU_DATA:-} ]]; then extra+=(-L "$QEMU_DATA"); fi
+timeout -k 5 "${BOOT_TIMEOUT:-180}" "$qemu" "${machine[@]}" \
+    -nodefaults -display none -serial stdio -monitor none -no-reboot -nic none "${extra[@]}" \
+    -kernel "$kernel" -initrd "$stage/initramfs.cpio.gz" -append "$cmdline" >"$log" 2>&1 || {
+        tail -n 40 "$log" >&2; exit 1;
+    }
