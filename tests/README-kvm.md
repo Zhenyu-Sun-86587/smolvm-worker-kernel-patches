@@ -36,3 +36,16 @@ slot and writable data slot. The payload reports a byte via a checked
 TAP diagnostics report exec PIDs, VM and vCPU lifetimes, mapped
 addresses, and observed and expected values. Peer requests and reaping
 have finite deadlines.
+
+To require direct SPTE coverage, mount tracefs in the disposable
+candidate guest at `/sys/kernel/tracing`, create a dedicated instance,
+and set `SMOLVM_COW_TRACE_INSTANCE` to its absolute path, for example
+`/sys/kernel/tracing/instances/smolvm-cow`. The live donor case enables
+`kvmmmu:kvm_tdp_mmu_spte_changed` in that instance. It takes three
+separate trace snapshots, limited to GFN 4, level 1 and the PID acting
+in each snapshot. It requires the write-bit changes `0 -> 1` on the
+donor's first store, `1 -> 0` in the importer, and `0 -> 1` on the
+donor's next store. The donor's VM and memslot stay open throughout.
+The harness clears the instance and prints only the verified permissions.
+A missing witness fails the live donor case and leaves the TAP plan at
+five tests. The trace setting has no effect on `--smoke`.
