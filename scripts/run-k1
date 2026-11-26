@@ -36,7 +36,7 @@ $bb uname -r
 if [ -r /sys/kernel/smolvm_cow/abi ]; then $bb cat /sys/kernel/smolvm_cow/abi; fi
 /bin/cow-selftest
 status=$?
-if read -r tainted </proc/sys/kernel/tainted; then echo "SMOLVM_COW_K1_TAINTED=$tainted"; fi
+if tainted=$("$bb" cat /proc/sys/kernel/tainted); then echo "SMOLVM_COW_K1_TAINTED=$tainted"; fi
 echo "SMOLVM_COW_K1_RESULT=$status"
 $bb poweroff -f
 INIT
@@ -48,7 +48,7 @@ if [[ -n ${QEMU_DATA:-} ]]; then extra+=(-L "$QEMU_DATA"); fi
 timeout -k 5 "${BOOT_TIMEOUT:-180}" "$qemu" -machine pc,accel=tcg -cpu max -smp 2 -m 384 \
     -nodefaults -display none -serial stdio -monitor none -no-reboot -nic none "${extra[@]}" \
     -kernel "$kernel" -initrd "$stage/initramfs.cpio.gz" \
-    -append 'console=ttyS0,115200 panic=-1 oops=panic panic_on_warn=1 nokaslr' > "$log" 2>&1 || {
+    -append 'console=ttyS0,115200 panic=-1 oops=panic panic_on_warn=1' > "$log" 2>&1 || {
         tail -n 40 "$log" >&2; exit 1;
     }
 # A portable kselftest can exit zero with skipped cases. The K1 guest must
@@ -70,9 +70,10 @@ awk '
     }
     tap && /^1\.\.[0-9]+$/ { plan++; expected = substr($0, 4) + 0 }
     /^SMOLVM_COW_K1_RESULT=0$/ { success++ }
+    success && /reboot: Power down$/ { poweroff++ }
     END {
         if (tap != 1 || plan != 1 || !count || count != expected ||
-            failed || success != 1) exit 1
+            failed || success != 1 || poweroff != 1) exit 1
         printf "K1 TAP: %d passed, %d skipped, %d total\n", count - skipped, skipped, count
     }
 ' "$log" || { tail -n 40 "$log" >&2; exit 1; }
