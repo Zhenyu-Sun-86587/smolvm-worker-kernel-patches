@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# != 4 ]]; then echo "Usage: $0 k1|extended prepared-tree build-directory new-kernel-bundle.tar.gz" >&2; exit 2; fi
+if [[ $# != 4 ]]; then echo "Usage: $0 k1|extended|worker prepared-tree build-directory new-kernel-bundle.tar.gz" >&2; exit 2; fi
 profile=$1
 shift
 case "$profile" in
-    k1|extended) ;;
+    k1|extended|worker) ;;
     *) echo "Unknown kernel profile: $profile" >&2; exit 2 ;;
 esac
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -17,6 +17,10 @@ cmp "$src/include/uapi/linux/smolvm_cow.h" "$repo/uapi/linux/smolvm_cow.h"
 release=$(cat "$out/include/config/kernel.release")
 [[ "$release" == "6.18.65-smolvm-cow-$profile" ]] || { echo "Unexpected kernel release $release" >&2; exit 1; }
 grep -qx 'CONFIG_SMOLVM_COW_IMPORT=y' "$out/.config"
+if [[ $profile == worker ]]; then
+    grep -qx 'CONFIG_SECCOMP=y' "$out/.config"
+    grep -qx 'CONFIG_SECCOMP_FILTER=y' "$out/.config"
+fi
 nr=$(awk '$1 == "#define" && $2 == "__NR_smolvm_cow" {print $3}' "$out/arch/x86/include/generated/uapi/asm/unistd_64.h")
 [[ "$nr" =~ ^[0-9]+$ ]] || { echo 'Missing unique generated syscall number' >&2; exit 1; }
 mkdir -p "$(dirname "$bundle")"

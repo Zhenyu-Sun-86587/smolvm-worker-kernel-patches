@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# != 2 && $# != 3 ]]; then echo "Usage: $0 prepared-kernel-tree build-directory [k1|extended]" >&2; exit 2; fi
+if [[ $# != 2 && $# != 3 ]]; then echo "Usage: $0 prepared-kernel-tree build-directory [k1|extended|worker]" >&2; exit 2; fi
 repo=$(cd "$(dirname "$0")/.." && pwd)
 src=$(realpath -e "$1")
 out=$(realpath -m "$2")
@@ -9,13 +9,17 @@ config="$repo/configs/k1-x86_64.config"
 required=(64BIT SMP ACPI PCI BINFMT_ELF BLK_DEV_INITRD RD_GZIP DEVTMPFS PROC_FS SYSFS SERIAL_8250_CONSOLE UNIX SMOLVM_COW_IMPORT IO_URING TRANSPARENT_HUGEPAGE PROC_PAGE_MONITOR PROVE_LOCKING DEBUG_VM FAILSLAB FAIL_PAGE_ALLOC)
 case "$profile" in
     k1) release=-smolvm-cow-k1 ;;
-    extended)
-        release=-smolvm-cow-extended
+    extended|worker)
+        release="-smolvm-cow-$profile"
         combined=$(mktemp)
         trap 'rm -f -- "$combined"' EXIT
         cat "$config" "$repo/configs/extended-x86_64.config" >"$combined"
         config="$combined"
         required+=(NUMA X86_64_ACPI_NUMA MIGRATION ADVISE_SYSCALLS SWAP CGROUPS MEMCG ZRAM ZRAM_DEF_COMP_LZ4 VM_EVENT_COUNTERS KVM_X86 KVM_INTEL KVM_AMD KVM_GUEST)
+        if [[ $profile == worker ]]; then
+            cat "$repo/configs/worker-x86_64.config" >>"$combined"
+            required+=(SECCOMP SECCOMP_FILTER)
+        fi
         ;;
     *) echo "Unknown kernel profile: $profile" >&2; exit 2 ;;
 esac

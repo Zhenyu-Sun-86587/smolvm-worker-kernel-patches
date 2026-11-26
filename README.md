@@ -51,6 +51,14 @@ image="$PWD/objects-extended/arch/x86/boot/bzImage"
 
 The memory cases check what was swapped, reclaimed, migrated or rejected. The KVM cases check source and child Guest stores, a read-only anchor with two readers, a device-thread store and source exit. [Memory test details](tests/README-mm.md) · [KVM test details](tests/README-kvm.md)
 
+The isolated Runtime bootstrap experiment uses the `worker` build profile.
+It adds seccomp filtering to the extended test kernel so the target VMM can
+deny the private CoW syscall after import. Build it with a separate output
+directory using `scripts/build-kernel <linux> <objects-worker> worker`. This
+is a serial-console test kernel for the disposable Worker fixture. Package its
+image, config, ABI and checksums with
+`scripts/package-kernel worker <linux> <objects-worker> <bundle.tar.gz>`.
+
 ## Verification boundary
 
 The November 26 K1 candidate passed all required tests on two independent QEMU TCG boots. Both runs recorded 18 passes and one grouped skip for swap, migration and forced reclaim. The report includes the raw serial captures, TAP and artifact checksums. [K1 acceptance record](evidence/k1-2026-11-26/README.md)
