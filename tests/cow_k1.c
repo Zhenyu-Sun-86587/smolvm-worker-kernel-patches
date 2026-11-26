@@ -9,6 +9,7 @@
 #include <limits.h>
 #include <linux/io_uring.h>
 #include <linux/magic.h>
+#include <linux/mempolicy.h>
 #include <linux/smolvm_cow.h>
 #include <poll.h>
 #include <setjmp.h>
@@ -42,10 +43,14 @@
 #define WAIT_MS 5000
 #define KSFT_SKIP 4
 #define MAX_FAULT_POINTS 16U
+#define PAGEOUT_ATTEMPTS 32U
 #define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
 
 #ifndef MADV_COLLAPSE
 #define MADV_COLLAPSE 25
+#endif
+#ifndef MADV_PAGEOUT
+#define MADV_PAGEOUT 21
 #endif
 
 static const uintptr_t ranges[] = { UINT64_C(0x4000000000), UINT64_C(0x4000400000) };
@@ -87,6 +92,17 @@ enum command {
 	CHECK_SHARING,
 	UNMAP,
 	EXIT,
+	CHECK_PAGE_STATE,
+	PAGEOUT_PAGE,
+	QUERY_PAGE_NODE,
+	MOVE_PAGE,
+};
+
+/* Top two bits of the /proc/PID/pagemap entry. */
+enum page_state {
+	PAGE_ABSENT = 0,
+	PAGE_SWAPPED = 1,
+	PAGE_PRESENT = 2,
 };
 
 enum range_profile {
@@ -889,6 +905,109 @@ static int lineage(struct peer peers[2])
 	return error;
 }
 
+static int check_page_state(struct peer *peer, unsigned int page, enum page_state expected)
+{
+	struct reply reply;
+	int error = call(peer, (struct request){ .cmd = CHECK_PAGE_STATE, .page = page }, -1, &reply);
+
+	if (error || reply.error)
+		return error ?: reply.error;
+	printf("# pid=%ld page=%u pagemap present=%d swapped=%d, expected present=%d swapped=%d\n",
+	       (long)peer->pid, page, !!(reply.value & PAGE_PRESENT), !!(reply.value & PAGE_SWAPPED),
+	       !!(expected & PAGE_PRESENT), !!(expected & PAGE_SWAPPED));
+	return reply.value == expected ? 0 : EPROTO;
+}
+
+static int pageout(struct peer *peer, unsigned int page)
+{
+	return expect(peer, (struct request){ .cmd = PAGEOUT_PAGE, .page = page },
+		      -1, 0, "MADV_PAGEOUT followed by pagemap and smaps verification");
+}
+
+static int isolation_on_page(struct peer peers[2], unsigned int page)
+{
+	return read_byte(&peers[0], 0, page, source_bytes[page]) ?:
+	       read_byte(&peers[1], 0, page, source_bytes[page]) ?:
+	       write_byte(&peers[1], 0, page, 0xb1) ?:
+	       read_byte(&peers[0], 0, page, source_bytes[page]) ?:
+	       write_byte(&peers[0], 0, page, 0xa1) ?:
+	       read_byte(&peers[1], 0, page, 0xb1);
+}
+
+static int swap_rejection(struct peer peers[2])
+{
+	const unsigned int last = NORMAL_BYTES / PAGE_BYTES - 1;
+	unsigned int page;
+	int error = source_and_destination(peers) ?:
+		    check_page_state(&peers[0], last, PAGE_PRESENT) ?: pageout(&peers[0], last) ?:
+		    check_page_state(&peers[0], 0, PAGE_PRESENT) ?:
+		    import_from(&peers[1], &peers[0], IMPORT, 0, EOPNOTSUPP) ?:
+		    action(&peers[1], CHECK_PLACEHOLDER, 0, NORMAL_RANGE) ?:
+		    check_page_state(&peers[0], last, PAGE_SWAPPED);
+
+	for (page = 0; !error && page <= last; ++page)
+		error = check_page_state(&peers[1], page, PAGE_ABSENT) ?:
+			read_byte(&peers[0], 0, page, source_bytes[page]);
+	return error ?: check_page_state(&peers[0], last, PAGE_PRESENT) ?:
+	       import_from(&peers[1], &peers[0], IMPORT, 0, 0) ?: isolation_on_page(peers, last);
+}
+
+static int reclaim_after_import(struct peer peers[2])
+{
+	const unsigned int page = 1;
+	int error = source_and_destination(peers) ?:
+		    import_from(&peers[1], &peers[0], IMPORT, 0, 0) ?: isolation_on_page(peers, page);
+
+	/* MADV_PAGEOUT leaves multiply mapped folios alone. Reclaim both CoW copies. */
+	error = error ?: pageout(&peers[0], page) ?: pageout(&peers[1], page) ?:
+		check_page_state(&peers[0], page, PAGE_SWAPPED) ?:
+		check_page_state(&peers[1], page, PAGE_SWAPPED) ?:
+		read_byte(&peers[0], 0, page, 0xa1) ?: read_byte(&peers[1], 0, page, 0xb1);
+	return error ?: check_page_state(&peers[0], page, PAGE_PRESENT) ?:
+	       check_page_state(&peers[1], page, PAGE_PRESENT) ?:
+	       write_byte(&peers[1], 0, page, 0xc1) ?: read_byte(&peers[0], 0, page, 0xa1) ?:
+	       write_byte(&peers[0], 0, page, 0xd1) ?: read_byte(&peers[1], 0, page, 0xc1);
+}
+
+static int query_page_node(struct peer *peer, unsigned int page, unsigned int *node)
+{
+	struct reply reply;
+	int error = call(peer, (struct request){ .cmd = QUERY_PAGE_NODE, .page = page }, -1, &reply);
+
+	if (error || reply.error)
+		return error ?: reply.error;
+	*node = reply.value;
+	printf("# pid=%ld page=%u actual NUMA node=%u\n", (long)peer->pid, page, *node);
+	return 0;
+}
+
+static int migration_after_import(struct peer peers[2])
+{
+	const unsigned int page = 2;
+	unsigned int source_node, target_node, destination;
+	int error = source_and_destination(peers) ?:
+		    import_from(&peers[1], &peers[0], IMPORT, 0, 0) ?: check_initial_sharing(peers) ?:
+		    query_page_node(&peers[0], page, &source_node) ?:
+		    query_page_node(&peers[1], page, &target_node);
+
+	if (error)
+		return error == -KSFT_SKIP ? ENOENT : error;
+	if (source_node != target_node || source_node > 1)
+		return EPROTO;
+	destination = 1 - source_node;
+	error = expect(&peers[0], (struct request){ .cmd = MOVE_PAGE, .page = page, .value = destination },
+		       -1, 0, "move_pages of an imported CoW folio") ?:
+		query_page_node(&peers[0], page, &source_node) ?:
+		query_page_node(&peers[1], page, &target_node);
+	if (error)
+		return error;
+	if (source_node != destination || target_node != destination)
+		return EPROTO;
+	puts("# C06 sampled NUMA nodes before and after move_pages; transient migration-entry rejection was untested");
+	error = check_initial_sharing(peers);
+	return error == -KSFT_SKIP ? ENOENT : error ?: isolation_on_page(peers, page);
+}
+
 static int inspect_smaps(uintptr_t address, size_t length, const char *first,
 			 const char *second, unsigned int *amount)
 {
@@ -928,6 +1047,69 @@ static int inspect_smaps(uintptr_t address, size_t length, const char *first,
 		error = errno ?: EIO;
 	fclose(maps);
 	return error;
+}
+
+static int read_page_state(int pagemap, uintptr_t address, unsigned int *state)
+{
+	uint64_t entry;
+	off_t offset = address / PAGE_BYTES * sizeof(entry);
+	ssize_t size = pread(pagemap, &entry, sizeof(entry), offset);
+
+	if (size != (ssize_t)sizeof(entry))
+		return size < 0 ? errno : EIO;
+	*state = entry >> 62;
+	return 0;
+}
+
+static int pageout_local(uintptr_t base, size_t length, uintptr_t address, int pagemap)
+{
+	const struct timespec delay = { .tv_nsec = 25000000 };
+	unsigned int attempt, swap_kib, state = PAGE_ABSENT;
+	unsigned char residency;
+	int error;
+
+	for (attempt = 0; attempt < PAGEOUT_ATTEMPTS; ++attempt) {
+		if (madvise((void *)address, PAGE_BYTES, MADV_PAGEOUT))
+			return errno;
+		error = read_page_state(pagemap, address, &state);
+		if (error)
+			return error;
+		if (state == PAGE_SWAPPED) {
+			/* smaps counts real swap here, while pagemap also flags migration entries. */
+			error = inspect_smaps(base, length, "Swap", NULL, &swap_kib);
+			if (error)
+				return error;
+			if (swap_kib == PAGE_BYTES / 1024)
+				break;
+		}
+		nanosleep(&delay, NULL);
+	}
+	if (attempt == PAGEOUT_ATTEMPTS)
+		return ENODATA;
+	if (mincore((void *)address, PAGE_BYTES, &residency))
+		return errno;
+	dprintf(STDOUT_FILENO, "# pid=%ld hva=%#" PRIxPTR
+		" MADV_PAGEOUT pagemap present=0 swapped=1 smaps Swap=%u KiB mincore=%d\n",
+		(long)getpid(), address, swap_kib, residency & 1);
+	return 0;
+}
+
+static int move_local_page(uintptr_t address, const int *requested_node, unsigned int *actual_node)
+{
+	void *page = (void *)address;
+	int status = -EIO;
+	long result = syscall(SYS_move_pages, 0, 1UL, &page, requested_node, &status,
+			      requested_node ? MPOL_MF_MOVE_ALL : 0);
+
+	if (result < 0)
+		return errno;
+	if (result || status < 0) {
+		dprintf(STDERR_FILENO, "# move_pages pid=%ld hva=%#" PRIxPTR " returned %ld status=%d\n",
+			(long)getpid(), address, result, status);
+		return result ? EBUSY : -status;
+	}
+	*actual_node = status;
+	return requested_node && *requested_node != status ? EPROTO : 0;
 }
 
 static int register_own_pin(uintptr_t address)
@@ -1266,7 +1448,9 @@ static int peer_main(int socket)
 		length = request_bytes(request.cmd == PREPARE_THP ? THP_RANGE : request.profile);
 		if (!length)
 			return 1;
-		if ((request.cmd == READ_BYTE || request.cmd == WRITE_BYTE || request.cmd == PIN_OWN_PAGE) &&
+		if ((request.cmd == READ_BYTE || request.cmd == WRITE_BYTE || request.cmd == PIN_OWN_PAGE ||
+		     request.cmd == CHECK_PAGE_STATE || request.cmd == PAGEOUT_PAGE ||
+		     request.cmd == QUERY_PAGE_NODE || request.cmd == MOVE_PAGE) &&
 		    request.page >= mapped[request.range] / PAGE_BYTES)
 			return 1;
 		page = (void *)(address + request.page * PAGE_BYTES);
@@ -1369,6 +1553,27 @@ static int peer_main(int socket)
 		case CHECK_SHARING:
 			reply.error = inspect_smaps(address, length, "Shared_Clean", "Shared_Dirty", &reply.value);
 			break;
+		case CHECK_PAGE_STATE:
+		case PAGEOUT_PAGE: {
+			int pagemap = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+
+			if (pagemap < 0) {
+				reply.error = errno;
+				break;
+			}
+			if (request.cmd == PAGEOUT_PAGE)
+				reply.error = pageout_local(address, length, (uintptr_t)page, pagemap);
+			else
+				reply.error = read_page_state(pagemap, (uintptr_t)page, &reply.value);
+			close(pagemap);
+			break;
+		}
+		case QUERY_PAGE_NODE:
+		case MOVE_PAGE:
+			reply.error = move_local_page((uintptr_t)page,
+						      request.cmd == MOVE_PAGE ? &request.value : NULL,
+						      &reply.value);
+			break;
 		case UNMAP:
 			if (munmap((void *)address, mapped[request.range]))
 				reply.error = errno;
@@ -1410,6 +1615,7 @@ static void run_case(const char *name, int (*test)(struct peer[2]), bool allow, 
 int main(int argc, char **argv)
 {
 	struct smolvm_cow_query_v1 query;
+	bool extended_mm = argc == 2 && !strcmp(argv[1], "--extended-mm");
 	unsigned int i;
 	long status;
 
@@ -1419,8 +1625,8 @@ int main(int argc, char **argv)
 
 		return *end || fd < 0 || fd > INT_MAX ? 1 : peer_main((int)fd);
 	}
-	if (argc != 1) {
-		fprintf(stderr, "Usage: %s\n", argv[0]);
+	if (argc != 1 && !extended_mm) {
+		fprintf(stderr, "Usage: %s [--extended-mm]\n", argv[0]);
 		return 2;
 	}
 	if (!discover()) {
@@ -1472,7 +1678,13 @@ int main(int argc, char **argv)
 	run_case("C06 shared zero page and unpopulated hole preserve independent writes", zero_and_hole, true, NULL);
 	run_case("C06 repeated imports preserve isolation across anonymous lineage", lineage, true, NULL);
 	run_case("C06 read-only donor import becomes privately writable via mprotect", read_only_donor, true, NULL);
-	result("C06 swap, migration and reclaim", 0, "no forced swap/migration environment supplied");
+	if (extended_mm) {
+		run_case("C06 extended swap rejects a swapped donor and retries the same placeholder", swap_rejection, true, NULL);
+		run_case("C06 extended reclaim preserves isolated CoW copies after refault", reclaim_after_import, true, NULL);
+		run_case("C06 extended NUMA migration preserves a shared folio and later write isolation", migration_after_import, true, NULL);
+	} else {
+		result("C06 swap, migration and reclaim", 0, "no forced swap/migration environment supplied");
+	}
 	printf("1..%u\n", result_no);
 	return failed ? 1 : 0;
 }
