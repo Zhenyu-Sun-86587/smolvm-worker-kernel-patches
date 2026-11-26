@@ -15,7 +15,8 @@ trap 'rm -rf -- "$stage"' EXIT
 tar --no-same-owner -xf "$archive" -C "$stage"
 src="$stage/linux-6.18.65"
 for patch in 0001-smolvm-cow-uapi.patch 0002-smolvm-cow-mm.patch; do
-    (cd "$src" && git -c apply.whitespace=error apply --no-index "$repo/patches/$patch")
+    (cd "$src" && GIT_CEILING_DIRECTORIES="$stage" git apply --no-index --whitespace=error-all "$repo/patches/$patch")
 done
 cmp "$repo/uapi/linux/smolvm_cow.h" "$src/include/uapi/linux/smolvm_cow.h"
+(cd "$repo" && sha256sum patches/*.patch) > "$src/.smolvm-k1-patches"
 mv -T -- "$src" "$destination"
