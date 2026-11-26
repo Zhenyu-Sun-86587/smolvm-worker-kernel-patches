@@ -1,17 +1,32 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# != 2 ]]; then echo "Usage: $0 prepared-kernel-tree build-directory" >&2; exit 2; fi
+if [[ $# != 2 && $# != 3 ]]; then echo "Usage: $0 prepared-kernel-tree build-directory [k1|extended]" >&2; exit 2; fi
 repo=$(cd "$(dirname "$0")/.." && pwd)
 src=$(realpath -e "$1")
 out=$(realpath -m "$2")
+profile=${3:-k1}
+config="$repo/configs/k1-x86_64.config"
+required=(64BIT SMP ACPI PCI BINFMT_ELF BLK_DEV_INITRD RD_GZIP DEVTMPFS PROC_FS SYSFS SERIAL_8250_CONSOLE UNIX SMOLVM_COW_IMPORT IO_URING TRANSPARENT_HUGEPAGE PROC_PAGE_MONITOR PROVE_LOCKING DEBUG_VM FAILSLAB FAIL_PAGE_ALLOC)
+case "$profile" in
+    k1) release=-smolvm-cow-k1 ;;
+    extended)
+        release=-smolvm-cow-extended
+        combined=$(mktemp)
+        trap 'rm -f -- "$combined"' EXIT
+        cat "$config" "$repo/configs/extended-x86_64.config" >"$combined"
+        config="$combined"
+        required+=(NUMA X86_64_ACPI_NUMA MIGRATION ADVISE_SYSCALLS SWAP ZRAM ZRAM_DEF_COMP_LZ4 VM_EVENT_COUNTERS KVM_X86 KVM_INTEL KVM_AMD KVM_GUEST)
+        ;;
+    *) echo "Unknown kernel profile: $profile" >&2; exit 2 ;;
+esac
 (cd "$repo" && sha256sum --quiet -c "$src/.smolvm-k1-patches")
 cmp "$repo/uapi/linux/smolvm_cow.h" "$src/include/uapi/linux/smolvm_cow.h"
 mkdir -p "$out"
 export ARCH=x86_64 KBUILD_BUILD_USER=smolvm KBUILD_BUILD_HOST=kernel-cow
 export KBUILD_BUILD_TIMESTAMP='2026-11-23 00:00:00 +0000' KBUILD_BUILD_VERSION=1
-args=(-C "$src" O="$out" LOCALVERSION=-smolvm-cow-k1)
-make "${args[@]}" KCONFIG_ALLCONFIG="$repo/configs/k1-x86_64.config" allnoconfig
-for key in 64BIT SMP ACPI PCI BINFMT_ELF BLK_DEV_INITRD RD_GZIP DEVTMPFS PROC_FS SYSFS SERIAL_8250_CONSOLE UNIX SMOLVM_COW_IMPORT IO_URING TRANSPARENT_HUGEPAGE PROC_PAGE_MONITOR PROVE_LOCKING DEBUG_VM FAILSLAB FAIL_PAGE_ALLOC; do
+args=(-C "$src" O="$out" LOCALVERSION="$release")
+make "${args[@]}" KCONFIG_ALLCONFIG="$config" allnoconfig
+for key in "${required[@]}"; do
     grep -qx "CONFIG_${key}=y" "$out/.config" || { echo "Missing required CONFIG_$key" >&2; exit 1; }
 done
 make -j"${JOBS:-2}" "${args[@]}" bzImage

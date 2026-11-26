@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# != 4 || ( $1 != mm && $1 != kvm ) ]]; then
+    echo "Usage: $0 mm|kvm bzImage static-selftest serial.log" >&2
+    exit 2
+fi
+mode=$1
+log=$(realpath -m "$4")
+"$(dirname "$0")/boot-cow-test" "$mode" "$2" "$3" "$log"
+
+# Every case is mandatory in these profiles. Check the expected suite and plan
+# independently of the selftest's own exit status.
+awk -v mode="$mode" '
+    BEGIN {
+        if (mode == "mm") {
+            expected = 22
+            required["C06 extended swap"] = 0
+            required["C06 extended reclaim"] = 0
+            required["C06 extended NUMA migration"] = 0
+            required["C06 extended PTE-mapped mTHP"] = 0
+        } else {
+            expected = 5
+            required["KVM smoke creates an independent VM"] = 0
+            required["QUERY matches the discovered strict 4 KiB CoW ABI"] = 0
+            required["live donor keeps its VM and writable memslot"] = 0
+            required["read-only anchor and second reader"] = 0
+            required["device-thread store, source exit and grandchild import"] = 0
+        }
+    }
+    { sub(/\r$/, "") }
+    /^TAP version 13$/ { tap++; next }
+    /^Bail out!/ { invalid = 1; print > "/dev/stderr"; next }
+    tap && /^(ok|not ok) [0-9]+ - / {
+        number = ($1 == "ok" ? $2 : $3)
+        if (++count != number || plan) invalid = 1
+        name = $0
+        sub(/^(ok|not ok) [0-9]+ - /, "", name)
+        for (prefix in required)
+            if (index(name, prefix) == 1) required[prefix]++
+        if ($1 != "ok") {
+            failed++
+            print "FAIL " $0 > "/dev/stderr"
+        } else if (tolower($0) ~ /[[:space:]]+#[[:space:]]+skip([[:space:]]|$)/) {
+            skipped++
+            print "SKIP " $0 > "/dev/stderr"
+        } else if (tolower($0) ~ /[[:space:]]+#[[:space:]]+todo([[:space:]]|$)/) {
+            invalid = 1
+            print "Mandatory test marked TODO " $0 > "/dev/stderr"
+        } else {
+            passed++
+        }
+        next
+    }
+    tap && /^1\.\.[0-9]+($|[[:space:]]+#)/ {
+        plan++
+        planned = substr($1, 4) + 0
+        if (tolower($0) ~ /[[:space:]]+#[[:space:]]+skip([[:space:]]|$)/) {
+            invalid = 1
+            print "SKIP " $0 > "/dev/stderr"
+        }
+        next
+    }
+    tap && (/^(not )?ok([[:space:]]|$)/ || /^1\.\./) {
+        invalid = 1
+        print "Malformed TAP line " $0 > "/dev/stderr"
+        next
+    }
+    /^SMOLVM_COW_MM_SETUP=0$/ { setup++ }
+    /^SMOLVM_COW_EXTENDED_RESULT=/ {
+        result++
+        if ($0 != "SMOLVM_COW_EXTENDED_RESULT=0" || plan != 1) invalid = 1
+    }
+    result && /reboot: Power down$/ { poweroff++ }
+    END {
+        for (prefix in required) {
+            if (required[prefix] == 1) continue
+            print "Expected one TAP case starting with " prefix > "/dev/stderr"
+            invalid = 1
+        }
+        printf "Extended %s TAP: %d passed, %d failed, %d skipped, %d total\n",
+            mode, passed, failed, skipped, count
+        if (tap != 1 || plan != 1 || count != planned || passed != expected ||
+            invalid || failed || skipped || result != 1 || poweroff != 1 ||
+            (mode == "mm" && setup != 1)) exit 1
+    }
+' "$log" || { tail -n 40 "$log" >&2; exit 1; }
