@@ -8,6 +8,7 @@
 #include <linux/capability.h>
 #include <limits.h>
 #include <linux/io_uring.h>
+#include <linux/kernel-page-flags.h>
 #include <linux/magic.h>
 #include <linux/mempolicy.h>
 #include <linux/smolvm_cow.h>
@@ -37,6 +38,7 @@
 #define PAGE_BYTES 4096UL
 #define NORMAL_BYTES (4 * PAGE_BYTES)
 #define HUGE_BYTES (2UL << 20)
+#define MTHP_BYTES (64UL << 10)
 #define SIGNAL_BYTES (64UL << 20)
 #define SIGNAL_ATTEMPTS 4U
 #define PTE_MIN_GROWTH_KIB 24UL
@@ -73,6 +75,7 @@ enum command {
 	PREPARE_SHARED,
 	PREPARE_ZERO,
 	PREPARE_THP,
+	PREPARE_MTHP,
 	READ_BYTE,
 	WRITE_BYTE,
 	PROTECT_READ,
@@ -109,6 +112,7 @@ enum range_profile {
 	NORMAL_RANGE,
 	THP_RANGE,
 	SIGNAL_RANGE,
+	MTHP_RANGE,
 };
 
 struct request {
@@ -875,6 +879,24 @@ static int thp_rejection(struct peer peers[2])
 	       read_byte(&peers[0], 0, 2, source_bytes[2]);
 }
 
+static int mthp_rejection(struct peer peers[2])
+{
+	struct peer *source = &peers[0], *target = &peers[1];
+	const unsigned int last = MTHP_BYTES / PAGE_BYTES - 1;
+	const unsigned char expected = source_bytes[last % ARRAY_SIZE(source_bytes)];
+	struct request request = { .cmd = IMPORT, .profile = MTHP_RANGE };
+
+	return action(source, PREPARE_MTHP, 0, MTHP_RANGE) ?:
+	       action(target, PREPARE_PLACEHOLDER, 0, MTHP_RANGE) ?:
+	       expect(target, request, source->pidfd, EOPNOTSUPP, "IMPORT of PTE-mapped mTHP") ?:
+	       action(target, CHECK_PLACEHOLDER, 0, MTHP_RANGE) ?:
+	       read_byte(source, 0, last, expected) ?:
+	       action(source, PREPARE_SOURCE, 0, MTHP_RANGE) ?:
+	       expect(target, request, source->pidfd, 0, "retry with base pages") ?:
+	       read_byte(target, 0, last, expected) ?: write_byte(target, 0, last, 0x5e) ?:
+	       read_byte(source, 0, last, expected);
+}
+
 static int zero_and_hole(struct peer peers[2])
 {
 	return action(&peers[0], PREPARE_ZERO, 0, 0) ?:
@@ -1137,6 +1159,7 @@ static int register_own_pin(uintptr_t address)
 static int prep_mapping(uintptr_t address, size_t length, enum command cmd)
 {
 	const bool placeholder = cmd == PREPARE_PLACEHOLDER;
+	const bool huge = cmd == PREPARE_THP || cmd == PREPARE_MTHP;
 	const int protection = placeholder ? PROT_NONE : PROT_READ | PROT_WRITE;
 	const int flags = MAP_ANONYMOUS | MAP_FIXED_NOREPLACE |
 			  (cmd == PREPARE_SHARED ? MAP_SHARED : MAP_PRIVATE);
@@ -1151,16 +1174,19 @@ static int prep_mapping(uintptr_t address, size_t length, enum command cmd)
 	}
 	if (placeholder)
 		return 0;
-	int hint = cmd == PREPARE_THP ? MADV_HUGEPAGE : MADV_NOHUGEPAGE;
+	int hint = huge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE;
 	int error;
 
-	if (madvise((void *)map, length, hint) && (cmd == PREPARE_THP || errno != EINVAL))
+	if (madvise((void *)map, length, hint) && (huge || errno != EINVAL))
 		goto unmap;
 	for (page = 0; page < (cmd == PREPARE_ZERO ? 1 : length / PAGE_BYTES); ++page)
 		map[page * PAGE_BYTES] = source_bytes[page % sizeof(source_bytes)];
 	if (cmd == PREPARE_ZERO)
 		(void)map[2 * PAGE_BYTES];
 	if (cmd == PREPARE_THP && madvise((void *)map, length, MADV_COLLAPSE))
+		goto unmap;
+	/* Require the strict VMA policy before testing the installed folio type. */
+	if (cmd == PREPARE_MTHP && madvise((void *)map, length, MADV_NOHUGEPAGE))
 		goto unmap;
 	return 0;
 unmap:
@@ -1190,6 +1216,8 @@ static size_t request_bytes(enum range_profile profile)
 		return HUGE_BYTES;
 	case SIGNAL_RANGE:
 		return SIGNAL_BYTES;
+	case MTHP_RANGE:
+		return MTHP_BYTES;
 	case NORMAL_RANGE:
 		return NORMAL_BYTES;
 	default:
@@ -1312,12 +1340,69 @@ static int check_zero_layout(uintptr_t address, size_t length)
 	return anonymous == PAGE_BYTES / 1024 ? 0 : EPROTO;
 }
 
+static int read_page_records(const char *path, uint64_t index, uint64_t *records, size_t count)
+{
+	size_t bytes = count * sizeof(*records);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	ssize_t n;
+	int error;
+
+	if (fd < 0)
+		return errno;
+	do {
+		n = pread(fd, records, bytes, (off_t)(index * sizeof(*records)));
+	} while (n < 0 && errno == EINTR);
+	error = n < 0 ? errno : n == (ssize_t)bytes ? 0 : EIO;
+	close(fd);
+	return error;
+}
+
+static int check_mthp(uintptr_t address, size_t length)
+{
+	uint64_t entries[MTHP_BYTES / PAGE_BYTES], flags[MTHP_BYTES / PAGE_BYTES];
+	const uint64_t pfn_mask = (UINT64_C(1) << 55) - 1;
+	const uint64_t head = UINT64_C(1) << KPF_COMPOUND_HEAD;
+	const uint64_t tail = UINT64_C(1) << KPF_COMPOUND_TAIL;
+	const uint64_t anon_thp = (UINT64_C(1) << KPF_ANON) | (UINT64_C(1) << KPF_THP);
+	uint64_t first;
+	size_t i;
+	int error;
+
+	if (length != MTHP_BYTES)
+		return EINVAL;
+	error = read_page_records("/proc/self/pagemap", address / PAGE_BYTES, entries, ARRAY_SIZE(entries));
+	if (error)
+		return error;
+	first = entries[0] & pfn_mask;
+	if (!first)
+		return ENODATA;
+	for (i = 0; i < ARRAY_SIZE(entries); i++) {
+		if (!(entries[i] & (UINT64_C(1) << 63)) || (entries[i] & pfn_mask) != first + i)
+			return ENODATA;
+	}
+	/* Only inspect frames verified above to back this process's own small VMA. */
+	error = read_page_records("/proc/kpageflags", first, flags, ARRAY_SIZE(flags));
+	if (error)
+		return error;
+	for (i = 0; i < ARRAY_SIZE(flags); i++) {
+		uint64_t expected = anon_thp | (i == 0 ? head : tail);
+
+		if ((flags[i] & (anon_thp | head | tail)) != expected)
+			return ENODATA;
+	}
+	dprintf(STDOUT_FILENO, "# C06 MADV_NOHUGEPAGE source retains a %zu KiB anonymous THP, one head and %zu contiguous tails\n",
+		length / 1024, ARRAY_SIZE(flags) - 1);
+	return 0;
+}
+
 static int check_source_layout(uintptr_t address, size_t length, enum command cmd)
 {
 	unsigned int huge;
 	int error;
 
 	switch (cmd) {
+	case PREPARE_MTHP:
+		return check_mthp(address, length);
 	case PREPARE_SHARED:
 		error = check_mapping(address, length, "rw-s");
 		if (!error)
@@ -1479,6 +1564,7 @@ static int peer_main(int socket)
 		case PREPARE_SHARED:
 		case PREPARE_ZERO:
 		case PREPARE_THP:
+		case PREPARE_MTHP:
 			if (mapped[request.range] && munmap((void *)address, mapped[request.range])) {
 				reply.error = errno;
 				break;
@@ -1682,6 +1768,8 @@ int main(int argc, char **argv)
 		run_case("C06 extended swap rejects a swapped donor and retries the same placeholder", swap_rejection, true, NULL);
 		run_case("C06 extended reclaim preserves isolated CoW copies after refault", reclaim_after_import, true, NULL);
 		run_case("C06 extended NUMA migration preserves a shared folio and later write isolation", migration_after_import, true, NULL);
+		run_case("C06 extended PTE-mapped mTHP is rejected and the placeholder accepts base pages",
+			 mthp_rejection, true, NULL);
 	} else {
 		result("C06 swap, migration and reclaim", 0, "no forced swap/migration environment supplied");
 	}
