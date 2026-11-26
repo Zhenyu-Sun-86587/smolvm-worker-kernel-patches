@@ -27,6 +27,8 @@
 #define GUEST_PORT 0xe9U
 #define WAIT_MS 10000
 #define KSFT_SKIP 4
+#define SPTE_EVENT "events/kvmmmu/kvm_tdp_mmu_spte_changed/"
+#define SPTE_WRITABLE (1ULL << 1)
 
 extern const unsigned char cow_guest_write[], cow_guest_read[], cow_guest_end[];
 
@@ -563,7 +565,7 @@ static int check_byte(const struct peer *peer, enum operation operation, unsigne
 	return reply.value == byte ? 0 : EPROTO;
 }
 
-static int import_from(const struct peer *donor, const struct peer *target)
+static int prepare_import(const struct peer *donor, const struct peer *target)
 {
 	struct reply reply;
 	struct request auth = { .op = AUTHORIZE, .value = (unsigned int)target->pid };
@@ -571,7 +573,147 @@ static int import_from(const struct peer *donor, const struct peer *target)
 	printf("# holding %s pid=%ld for import into %s pid=%ld\n",
 	       donor->role, (long)donor->pid, target->role, (long)target->pid);
 	return command(donor, auth, "authorize peer", &reply) ?:
-	       control(target, RESERVE_RAM, "reserve range") ?: control(target, IMPORT_RAM, "IMPORT");
+	       control(target, RESERVE_RAM, "reserve range");
+}
+
+static int import_from(const struct peer *donor, const struct peer *target)
+{
+	return prepare_import(donor, target) ?: control(target, IMPORT_RAM, "IMPORT");
+}
+
+static int trace_write(int trace_dir, const char *file, const char *value)
+{
+	int fd = openat(trace_dir, file, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | (value ? 0 : O_TRUNC));
+	int error = 0;
+
+	if (fd < 0)
+		return errno;
+	if (value) {
+		size_t length = strlen(value);
+		ssize_t written = write(fd, value, length);
+
+		if (written < 0 || (size_t)written != length)
+			error = written < 0 ? errno : EIO;
+	}
+	if (close(fd) && !error)
+		error = errno;
+	return error;
+}
+
+static int open_spte_trace(int *trace_dir)
+{
+	static const char prefix[] = "/sys/kernel/tracing/instances/";
+	const char *path = getenv("SMOLVM_COW_TRACE_INSTANCE");
+	const char *name;
+	struct statfs fs;
+	int fd, error;
+
+	if (!path || !*path)
+		return 0;
+	if (strncmp(path, prefix, sizeof(prefix) - 1))
+		return EINVAL;
+	name = path + sizeof(prefix) - 1;
+	if (!*name || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, ".."))
+		return EINVAL;
+	fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return errno;
+	error = fstatfs(fd, &fs) ? errno : fs.f_type != TRACEFS_MAGIC ? EINVAL : 0;
+	if (error) {
+		close(fd);
+		return error;
+	}
+	*trace_dir = fd;
+	return trace_write(fd, "tracing_on", "0\n") ?: trace_write(fd, SPTE_EVENT "enable", "1\n");
+}
+
+static int close_spte_trace(int trace_dir)
+{
+	int stop, disable, clear;
+
+	if (trace_dir < 0)
+		return 0;
+	stop = trace_write(trace_dir, "tracing_on", "0\n");
+	disable = trace_write(trace_dir, SPTE_EVENT "enable", "0\n");
+	clear = trace_write(trace_dir, "trace", NULL);
+	close(trace_dir);
+	return stop ?: disable ?: clear;
+}
+
+static int begin_spte_window(int trace_dir, const struct peer *peer)
+{
+	char filter[96];
+
+	if (trace_dir < 0)
+		return 0;
+	snprintf(filter, sizeof(filter), "gfn == %lu && level == 1 && common_pid == %ld\n",
+		 DATA_GPA / PAGE_BYTES, (long)peer->pid);
+	return trace_write(trace_dir, "trace", NULL) ?: trace_write(trace_dir, SPTE_EVENT "filter", filter) ?:
+	       trace_write(trace_dir, "tracing_on", "1\n");
+}
+
+static int read_spte_window(FILE *trace, bool expected_writable)
+{
+	static const char event[] = " kvm_tdp_mmu_spte_changed: ";
+	char line[512];
+	bool matched = false, writable = !expected_writable;
+	unsigned int lines = 0;
+
+	while (fgets(line, sizeof(line), trace)) {
+		unsigned long long gfn, old, new;
+		unsigned long kept, written;
+		int address_space, level;
+		const char *fields;
+		bool previously_writable;
+
+		if (++lines > 512 ||
+		    (sscanf(line, "# entries-in-buffer/entries-written: %lu/%lu", &kept, &written) == 2 &&
+		     kept != written))
+			return EOVERFLOW;
+		fields = strstr(line, event);
+		if (!fields)
+			continue;
+		if (sscanf(fields + sizeof(event) - 1, "as id %d gfn %llx level %d old_spte %llx new_spte %llx",
+			   &address_space, &gfn, &level, &old, &new) != 5)
+			return EPROTO;
+		if (address_space != 0 || gfn != DATA_GPA / PAGE_BYTES || level != 1)
+			continue;
+		previously_writable = (old & SPTE_WRITABLE) != 0;
+		writable = (new & SPTE_WRITABLE) != 0;
+		if (previously_writable != expected_writable && writable == expected_writable)
+			matched = true;
+	}
+	if (ferror(trace))
+		return errno ?: EIO;
+	return matched && writable == expected_writable ? 0 : ENODATA;
+}
+
+static int end_spte_window(int trace_dir, const char *phase, bool writable)
+{
+	FILE *trace;
+	int fd, error;
+
+	if (trace_dir < 0)
+		return 0;
+	error = trace_write(trace_dir, "tracing_on", "0\n");
+	if (error)
+		return error;
+	fd = openat(trace_dir, "trace", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return errno;
+	trace = fdopen(fd, "r");
+	if (!trace) {
+		error = errno;
+		close(fd);
+		return error;
+	}
+	error = read_spte_window(trace, writable);
+	fclose(trace);
+	if (error)
+		printf("# KVM SPTE %s could not prove writable=%d: %s\n", phase, writable, strerror(error));
+	else
+		printf("# KVM SPTE %s writable=%d\n", phase, writable);
+	return error;
 }
 
 static int smoke_case(void)
@@ -588,12 +730,25 @@ static int smoke_case(void)
 static int live_case(void)
 {
 	struct peer donor = new_peer("live-donor"), child = new_peer("live-child");
-	int error = spawn_peer(&donor, -1) ?: control(&donor, PREPARE_RAM, "map RAM") ?:
-		    control(&donor, CREATE_VM, "create VM") ?:
-		    check_byte(&donor, GUEST_WRITE, 0, 0x31) ?: spawn_peer(&child, donor.pidfd) ?:
-		    import_from(&donor, &child) ?: control(&child, CREATE_VM, "create VM") ?:
-		    check_byte(&donor, GUEST_WRITE, 0, 0x42) ?: check_byte(&child, GUEST_READ, 0, 0x31) ?:
-		    check_byte(&child, GUEST_WRITE, 0, 0x53) ?: check_byte(&donor, GUEST_READ, 0, 0x42);
+	int trace_dir = -1;
+	int error = open_spte_trace(&trace_dir);
+
+	if (error)
+		printf("# KVM SPTE cannot configure the trace instance: %s\n", strerror(error));
+	error = error ?: spawn_peer(&donor, -1) ?: control(&donor, PREPARE_RAM, "map RAM") ?:
+		control(&donor, CREATE_VM, "create VM") ?:
+		begin_spte_window(trace_dir, &donor) ?: check_byte(&donor, GUEST_WRITE, 0, 0x31) ?:
+		end_spte_window(trace_dir, "donor-before-import", true) ?:
+		spawn_peer(&child, donor.pidfd) ?: prepare_import(&donor, &child) ?:
+		begin_spte_window(trace_dir, &child) ?: control(&child, IMPORT_RAM, "IMPORT") ?:
+		end_spte_window(trace_dir, "during-import", false) ?:
+		begin_spte_window(trace_dir, &donor) ?: check_byte(&donor, GUEST_WRITE, 0, 0x42) ?:
+		end_spte_window(trace_dir, "donor-after-import", true);
+	int trace_cleanup = close_spte_trace(trace_dir);
+
+	error = error ?: trace_cleanup ?: control(&child, CREATE_VM, "create VM") ?:
+		check_byte(&child, GUEST_READ, 0, 0x31) ?: check_byte(&child, GUEST_WRITE, 0, 0x53) ?:
+		check_byte(&donor, GUEST_READ, 0, 0x42);
 	int child_cleanup = stop_peer(&child, !error);
 	int donor_cleanup = stop_peer(&donor, !error);
 
