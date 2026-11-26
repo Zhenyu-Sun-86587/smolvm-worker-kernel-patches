@@ -32,6 +32,8 @@ make -C "$repo/tests" BUILD_DIR="$PWD/tools" SYSCALL_SOURCE="$PWD/linux/arch/x86
 
 The kernel bundle contains its resolved configuration, ABI record, UAPI header, both downstream patches, upstream base identifier, and individual SHA-256 hashes. The test runner takes the image, static selftest executable and serial-log path. It boots QEMU in software emulation with two virtual CPUs and a private initramfs. It terminates after the guest reports its test status and powers down. Use `QEMU`, `QEMU_BIOS`, `QEMU_DATA` and `BUSYBOX` to select tools outside the usual system locations.
 
+The runner checks the numbered TAP results and plan in the serial log. A skipped sharing, pin, allocation-failure or signal test fails K1 acceptance. The runner permits an unavailable THP mapping and the explicitly deferred swap, migration and reclaim case, and reports the number skipped.
+
 ## Verification boundary
 
 The serial log records whether the patched kernel actually booted and which page-isolation tests ran. Nested KVM guest write isolation, VMM held-capture integration, anchors, durable restore, performance and Worker rollback have separate acceptance criteria. Worker installation and bootloader changes are outside the build and selftest scripts.

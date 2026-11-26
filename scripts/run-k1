@@ -36,6 +36,7 @@ $bb uname -r
 if [ -r /sys/kernel/smolvm_cow/abi ]; then $bb cat /sys/kernel/smolvm_cow/abi; fi
 /bin/cow-selftest
 status=$?
+if read -r tainted </proc/sys/kernel/tainted; then echo "SMOLVM_COW_K1_TAINTED=$tainted"; fi
 echo "SMOLVM_COW_K1_RESULT=$status"
 $bb poweroff -f
 INIT
@@ -50,4 +51,28 @@ timeout -k 5 "${BOOT_TIMEOUT:-180}" "$qemu" -machine pc,accel=tcg -cpu max -smp 
     -append 'console=ttyS0,115200 panic=-1 oops=panic panic_on_warn=1 nokaslr' > "$log" 2>&1 || {
         tail -n 40 "$log" >&2; exit 1;
     }
-tr -d '\r' < "$log" | grep -x 'SMOLVM_COW_K1_RESULT=0' || { tail -n 40 "$log" >&2; exit 1; }
+# A portable kselftest can exit zero with skipped cases. The K1 guest must
+# actually exercise sharing, pin refusal, allocation failure and cancellation.
+awk '
+    { sub(/\r$/, "") }
+    /^TAP version 13$/ { tap++; next }
+    tap && /^(ok|not ok) [0-9]+ - / {
+        number = ($1 == "ok" ? $2 : $3)
+        if (++count != number || plan || $1 != "ok") failed = 1
+        if (/ # SKIP /) {
+            skipped++
+            if ($0 !~ / - C06 (real THP mapping |swap, migration and reclaim # SKIP )/) {
+                print "Required K1 test skipped: " $0 > "/dev/stderr"
+                failed = 1
+            }
+        }
+        next
+    }
+    tap && /^1\.\.[0-9]+$/ { plan++; expected = substr($0, 4) + 0 }
+    /^SMOLVM_COW_K1_RESULT=0$/ { success++ }
+    END {
+        if (tap != 1 || plan != 1 || !count || count != expected ||
+            failed || success != 1) exit 1
+        printf "K1 TAP: %d passed, %d skipped, %d total\n", count - skipped, skipped, count
+    }
+' "$log" || { tail -n 40 "$log" >&2; exit 1; }
