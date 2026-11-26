@@ -170,8 +170,8 @@ static int check_query_length(size_t length, int expected)
 	memcpy(&buffer, &original, sizeof(buffer));
 	status = syscall(cow_nr, SMOLVM_COW_OP_QUERY, &buffer, length);
 	error = status < 0 ? errno : 0;
-	printf("# QUERY size=%zu returned %ld errno=%d, expected errno=%d\n",
-	       length, status, error, expected);
+	printf("# QUERY size=%zu returned %ld, kernel result %ld, expected %d\n",
+	       length, status, status < 0 ? -(long)error : status, -expected);
 	if (memcmp(&buffer, &original, sizeof(buffer))) {
 		puts("# QUERY modified the output buffer on error");
 		return EPROTO;
@@ -353,10 +353,14 @@ static int expect(struct peer *peer, struct request request, int fd, int expecte
 
 	if (error)
 		return error;
-	if (reply.error == expected)
-		return 0;
-	fprintf(stderr, "# %s returned %d, expected %d\n", where, reply.error, expected);
-	return EPROTO;
+	if (reply.error != expected) {
+		fprintf(stderr, "# %s returned %d, expected %d\n", where, -reply.error, -expected);
+		return EPROTO;
+	}
+	if (expected)
+		printf("# %s pid=%ld hva=%#" PRIxPTR " returned %d (%s)\n",
+		       where, (long)peer->pid, ranges[request.range], -reply.error, strerror(reply.error));
+	return 0;
 }
 
 static int action(struct peer *peer, enum command cmd, unsigned int range, enum range_profile profile)
@@ -627,7 +631,7 @@ static int allocation_failure(struct peer peers[2])
 			return reply.error ?: EPROTO;
 		}
 		if (reply.error == ENOMEM && reply.value == 0) {
-			printf("# IMPORT returned ENOMEM at scoped fail-nth %u\n", nth);
+			printf("# IMPORT returned %d (ENOMEM) at scoped fail-nth %u\n", -reply.error, nth);
 			return read_byte(&peers[0], 0, 0, source_bytes[0]) ?:
 			       read_byte(&peers[0], 0, 3, source_bytes[3]) ?:
 			       action(&peers[1], CHECK_PLACEHOLDER, 0, 0) ?:
@@ -679,9 +683,13 @@ static int trace_interrupted_exit(struct peer *peer, bool *proof)
 				 * after userspace has resumed or IMPORT succeeded.
 				 */
 				if ((status >> 16) == PTRACE_EVENT_EXIT &&
-				    ptrace(PTRACE_GETREGS, peer->pid, NULL, &regs) == 0)
+				    ptrace(PTRACE_GETREGS, peer->pid, NULL, &regs) == 0) {
 					*proof = regs.orig_rax == (unsigned long long)cow_nr &&
 						 (long long)regs.rax == -EINTR;
+					if (*proof)
+						printf("# PTRACE_EVENT_EXIT pid=%ld IMPORT syscall nr=%llu returned %lld (-EINTR)\n",
+						       (long)peer->pid, regs.orig_rax, (long long)regs.rax);
+				}
 				if (ptrace(PTRACE_CONT, peer->pid, NULL, NULL) < 0 && errno != ESRCH)
 					return errno;
 			} else {
@@ -881,26 +889,37 @@ static int lineage(struct peer peers[2])
 	return error;
 }
 
-static int inspect_sharing(uintptr_t address, unsigned int *amount)
+static int inspect_smaps(uintptr_t address, size_t length, const char *first,
+			 const char *second, unsigned int *amount)
 {
 	FILE *maps = fopen("/proc/self/smaps", "re");
-	char line[320];
-	unsigned int clean, dirty;
-	bool in_range = false, saw_clean = false;
+	char line[320], field[32];
+	unsigned int value;
+	bool in_range = false;
 	int error = ENODATA;
 
 	if (!maps)
 		return errno;
+	*amount = 0;
 	while (fgets(line, sizeof(line), maps)) {
 		unsigned long start, stop;
 
 		if (sscanf(line, "%lx-%lx", &start, &stop) == 2) {
-			in_range = start == address && stop == address + NORMAL_BYTES;
-			saw_clean = false;
-		} else if (in_range && sscanf(line, "Shared_Clean: %u kB", &clean) == 1) {
-			saw_clean = true;
-		} else if (in_range && saw_clean && sscanf(line, "Shared_Dirty: %u kB", &dirty) == 1) {
-			*amount = clean + dirty;
+			if (in_range)
+				break;
+			in_range = start == address && stop == address + length;
+			continue;
+		}
+		if (!in_range || sscanf(line, "%31[^:]: %u kB", field, &value) != 2)
+			continue;
+		if (first && !strcmp(field, first)) {
+			*amount += value;
+			first = NULL;
+		} else if (second && !strcmp(field, second)) {
+			*amount += value;
+			second = NULL;
+		}
+		if (!first && !second) {
 			error = 0;
 			break;
 		}
@@ -1086,6 +1105,60 @@ static int check_mapping(uintptr_t address, size_t length, const char *expected)
 	return error;
 }
 
+static int check_zero_layout(uintptr_t address, size_t length)
+{
+	unsigned char resident[NORMAL_BYTES / PAGE_BYTES];
+	unsigned int anonymous;
+	int error;
+
+	if (length != NORMAL_BYTES)
+		return EINVAL;
+	if (mincore((void *)address, length, resident))
+		return errno;
+	dprintf(STDOUT_FILENO, "# C06 source hva=%#" PRIxPTR " mincore pages 0-3=%u,%u,%u,%u\n",
+		address, resident[0] & 1U, resident[1] & 1U, resident[2] & 1U, resident[3] & 1U);
+	if (!(resident[0] & 1) || (resident[1] & 1) || !(resident[2] & 1) || (resident[3] & 1))
+		return EPROTO;
+	error = inspect_smaps(address, length, "Anonymous", NULL, &anonymous);
+	if (error == ENOENT) {
+		dprintf(STDOUT_FILENO, "# C06 source smaps unavailable for anonymous RSS\n");
+		return 0;
+	}
+	if (error)
+		return error;
+	dprintf(STDOUT_FILENO, "# C06 source hva=%#" PRIxPTR " smaps Anonymous=%u KiB\n", address, anonymous);
+	return anonymous == PAGE_BYTES / 1024 ? 0 : EPROTO;
+}
+
+static int check_source_layout(uintptr_t address, size_t length, enum command cmd)
+{
+	unsigned int huge;
+	int error;
+
+	switch (cmd) {
+	case PREPARE_SHARED:
+		error = check_mapping(address, length, "rw-s");
+		if (!error)
+			dprintf(STDOUT_FILENO, "# C06 source mapping hva=%#" PRIxPTR " bytes=%zu rw-s\n",
+				address, length);
+		return error;
+	case PREPARE_THP:
+		error = inspect_smaps(address, length, "AnonHugePages", NULL, &huge);
+		if (error == ENOENT) {
+			dprintf(STDOUT_FILENO, "# C06 source MADV_COLLAPSE succeeded, smaps unavailable\n");
+			return 0;
+		}
+		if (error)
+			return error;
+		dprintf(STDOUT_FILENO, "# C06 source hva=%#" PRIxPTR " smaps AnonHugePages=%u KiB\n", address, huge);
+		return huge == length / 1024 ? 0 : EAGAIN;
+	case PREPARE_ZERO:
+		return check_zero_layout(address, length);
+	default:
+		return 0;
+	}
+}
+
 static int check_untouched(uintptr_t address, size_t length)
 {
 	unsigned char residency[SIGNAL_BYTES / PAGE_BYTES];
@@ -1228,6 +1301,8 @@ static int peer_main(int socket)
 			}
 			reply.error = prep_mapping(address, length, request.cmd);
 			mapped[request.range] = reply.error ? 0 : length;
+			if (!reply.error)
+				reply.error = check_source_layout(address, length, request.cmd);
 			break;
 		case READ_BYTE:
 			reply.value = *page;
@@ -1292,7 +1367,7 @@ static int peer_main(int socket)
 #endif
 			break;
 		case CHECK_SHARING:
-			reply.error = inspect_sharing(address, &reply.value);
+			reply.error = inspect_smaps(address, length, "Shared_Clean", "Shared_Dirty", &reply.value);
 			break;
 		case UNMAP:
 			if (munmap((void *)address, mapped[request.range]))
