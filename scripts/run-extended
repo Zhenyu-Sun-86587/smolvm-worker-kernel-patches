@@ -13,11 +13,12 @@ log=$(realpath -m "$4")
 awk -v mode="$mode" '
     BEGIN {
         if (mode == "mm") {
-            expected = 22
+            expected = 23
             required["C06 extended swap"] = 0
             required["C06 extended reclaim"] = 0
             required["C06 extended NUMA migration"] = 0
             required["C06 extended PTE-mapped mTHP"] = 0
+            required["C06 extended shared reclaim"] = 0
         } else {
             expected = 5
             required["KVM smoke creates an independent VM"] = 0
