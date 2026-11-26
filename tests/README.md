@@ -25,17 +25,18 @@ or does not match. Output is TAP 13.
 
 The harness first reads the genuine sysfs marker
 `/sys/kernel/smolvm_cow/abi`. It requires the matching ABI ID, SHA-256
-of the UAPI header, and native syscall number used at build time. Only after the match does it use the
-published syscall number to issue QUERY. A stock kernel should report
-SKIP before issuing any private syscall.
+of the UAPI header, and native syscall number used at build time. After
+the match it uses the published syscall number to issue QUERY. A stock
+kernel should report SKIP before issuing any private syscall.
 
 | Case | Evidence |
 | --- | --- |
-| C01 | Independently exec'd peers import the same HVA and preserve writes in both directions. When proc smaps is available, the target reports the four initially shared dirty pages before the writes. |
+| QUERY | The exact length returns the v1 layout and overwrites the reserved output with zeroes. One byte short returns `EINVAL` and one byte over returns `E2BIG`. Both errors leave the sentinel bytes intact. |
+| C01 | Independently exec'd peers import at the same HVA and preserve writes in both directions. TAP diagnostics record both peer PIDs, the HVA, and the byte values read and written. Before either peer writes, each must report 16 KiB shared in the exact VMA, as measured by `Shared_Clean` plus `Shared_Dirty` in `smaps`. The sharing case is skipped if both peers lack `smaps`. |
 | C02 | The target reads a previously untouched page after the source unmaps it and exits. The retained pidfd fails a fresh import. |
-| C03 | An occupied destination, same-mm import, partial range, unknown flags, and bad pointer are rejected. A sibling without credentials cannot import the source. A shared gate starts reciprocal requests concurrently with a bounded wait. |
+| C03 | An occupied destination, same-mm import, partial range, unknown flags, and bad pointer are rejected. Each nonzero IMPORT reserved word yields `EINVAL` and leaves the same `PROT_NONE` VMA without resident pages, as checked with `mincore`. A valid IMPORT into that placeholder then yields the original bytes in both peers. A sibling without credentials cannot import the source. A shared gate starts reciprocal requests concurrently with a bounded wait. |
 | C04 | An available io_uring registered buffer pins the source's last page. The kernel refuses strict import, leaves the original PROT_NONE destination empty, and permits import after unpinning. When enabled, per-task fail-nth must yield ENOMEM while leaving the source and destination intact. A subsequent clean import must succeed. The signal case imports 64 MiB, sends SIGKILL only to the owned destination after its page tables grow, and counts only a traced IMPORT exit with EINTR. It then confirms source writes and a clean import into a fresh destination. Missed or unavailable in-flight evidence is reported as skipped. |
-| C06 | Shared and established THP mappings are rejected. Unpopulated holes, shared zero pages, and repeated anonymous imports preserve isolation. THP establishment is skipped when unavailable. Swap, migration, and forced reclaim are reported as skipped. |
+| C06 | Shared and established THP mappings are rejected. Unpopulated holes, shared zero pages, and repeated anonymous imports preserve isolation. For a read-only donor, the target starts as `r--p` and a userspace store raises `SIGSEGV` with `SEGV_ACCERR`. After `mprotect(PROT_READ \| PROT_WRITE)`, the same target address takes a private write and the donor retains its original value. THP establishment is skipped when unavailable. Swap, migration, and forced reclaim are reported as skipped. |
 
 `UAPI_DIR` can point at a coordinated header directory during parallel
 development. `SYSCALL_SOURCE` can point to the actual native x86_64 syscall

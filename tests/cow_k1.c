@@ -4,12 +4,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <inttypes.h>
 #include <linux/capability.h>
 #include <limits.h>
 #include <linux/io_uring.h>
 #include <linux/magic.h>
 #include <linux/smolvm_cow.h>
 #include <poll.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -40,6 +42,7 @@
 #define WAIT_MS 5000
 #define KSFT_SKIP 4
 #define MAX_FAULT_POINTS 16U
+#define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
 
 #ifndef MADV_COLLAPSE
 #define MADV_COLLAPSE 25
@@ -67,14 +70,18 @@ enum command {
 	PREPARE_THP,
 	READ_BYTE,
 	WRITE_BYTE,
+	PROTECT_READ,
+	PROTECT_READ_WRITE,
 	IMPORT,
 	IMPORT_REVERSE,
 	IMPORT_SHORT,
 	IMPORT_FLAGS,
+	IMPORT_RESERVED,
 	IMPORT_BAD_POINTER,
 	IMPORT_FAULT,
 	CHECK_EMPTY,
 	CHECK_PLACEHOLDER,
+	CHECK_READ_ONLY,
 	PIN_OWN_PAGE,
 	UNPIN_OWN_PAGE,
 	CHECK_SHARING,
@@ -148,6 +155,28 @@ static void result(const char *name, int error, const char *skip)
 		printf(" # %s", strerror(error));
 	putchar('\n');
 	failed += error != 0;
+}
+
+static int check_query_length(size_t length, int expected)
+{
+	struct {
+		struct smolvm_cow_query_v1 query;
+		unsigned char extra;
+	} buffer, original;
+	long status;
+	int error;
+
+	memset(&original, 0xa5, sizeof(original));
+	memcpy(&buffer, &original, sizeof(buffer));
+	status = syscall(cow_nr, SMOLVM_COW_OP_QUERY, &buffer, length);
+	error = status < 0 ? errno : 0;
+	printf("# QUERY size=%zu returned %ld errno=%d, expected errno=%d\n",
+	       length, status, error, expected);
+	if (memcmp(&buffer, &original, sizeof(buffer))) {
+		puts("# QUERY modified the output buffer on error");
+		return EPROTO;
+	}
+	return status == -1 && error == expected ? 0 : EPROTO;
 }
 
 static int send_request(int socket, struct request request, int descriptor)
@@ -277,8 +306,9 @@ static int spawn(struct peer *peer)
 	return ENOSYS;
 #endif
 	struct reply online;
+	int error = wait_reply(peer, &online);
 
-	return wait_reply(peer, &online) ?: online.error;
+	return error ?: online.error ?: (online.value == (unsigned int)peer->pid ? 0 : EPROTO);
 }
 
 static int dispose(struct peer *peer, bool graceful)
@@ -351,17 +381,25 @@ static int read_byte(struct peer *peer, unsigned int range, unsigned int page,
 
 	if (error || reply.error)
 		return error ?: reply.error;
-	if (reply.value == expected)
+	if (reply.value == expected) {
+		printf("# pid=%ld read hva=%#" PRIxPTR " value=0x%02x\n",
+		       (long)peer->pid, ranges[range] + page * PAGE_BYTES, reply.value);
 		return 0;
-	fprintf(stderr, "# Page %u read 0x%02x, expected 0x%02x\n", page, reply.value, expected);
+	}
+	fprintf(stderr, "# pid=%ld hva=%#" PRIxPTR " read 0x%02x, expected 0x%02x\n",
+		(long)peer->pid, ranges[range] + page * PAGE_BYTES, reply.value, expected);
 	return EPROTO;
 }
 
 static int write_byte(struct peer *peer, unsigned int range, unsigned int page, unsigned char value)
 {
-	return expect(peer, (struct request){ .cmd = WRITE_BYTE, .range = range, .page = page,
-					    .value = value },
-		      -1, 0, "write");
+	int error = expect(peer, (struct request){ .cmd = WRITE_BYTE, .range = range, .page = page,
+						  .value = value }, -1, 0, "write");
+
+	if (!error)
+		printf("# pid=%ld wrote hva=%#" PRIxPTR " value=0x%02x\n",
+		       (long)peer->pid, ranges[range] + page * PAGE_BYTES, value);
+	return error;
 }
 
 static int source_and_destination(struct peer peers[2])
@@ -389,31 +427,38 @@ static int setup(struct peer peers[2], bool allow)
 	return error;
 }
 
-static int check_initial_sharing(struct peer *peer)
+static int check_initial_sharing(struct peer peers[2])
 {
-	struct reply reply;
-	int error = call(peer, (struct request){ .cmd = CHECK_SHARING }, -1, &reply);
+	struct request request = { .cmd = CHECK_SHARING };
+	struct reply donor, target;
+	int error = call(&peers[0], request, -1, &donor) ?:
+		    call(&peers[1], request, -1, &target);
 
 	if (error)
 		return error;
-	if (reply.error == ENOENT || reply.error == ENODATA) {
-		result("C01 initial source/target share data pages", 0, "proc smaps unavailable");
-		return 0;
-	}
-	result("C01 initial source/target share data pages",
-	       reply.error ?: (reply.value >= NORMAL_BYTES / 1024 ? 0 : EPROTO), NULL);
-	return 0;
+	if (donor.error == ENOENT && target.error == ENOENT)
+		return -KSFT_SKIP;
+	if (donor.error || target.error)
+		return donor.error ?: target.error;
+	printf("# C01 smaps shared clean + dirty donor_kib=%u target_kib=%u expected_kib=%lu\n",
+	       donor.value, target.value, NORMAL_BYTES / 1024);
+	return donor.value == NORMAL_BYTES / 1024 && target.value == NORMAL_BYTES / 1024 ? 0 : EPROTO;
 }
 
 static int isolation(struct peer peers[2])
 {
 	int error = source_and_destination(peers) ?: import_from(&peers[1], &peers[0], IMPORT, 0, 0);
 
-	if (!error)
-		error = check_initial_sharing(&peers[1]);
-	else
-		result("C01 initial source/target share data pages", 0, "IMPORT did not complete");
-	return error ?: read_byte(&peers[1], 0, 0, source_bytes[0]) ?:
+	if (error) {
+		result("C01 initial donor and target share all data pages", 0, "IMPORT did not complete");
+		return error;
+	}
+	printf("# C01 donor exec pid=%ld target exec pid=%ld same hva=%#" PRIxPTR " bytes=%lu\n",
+	       (long)peers[0].pid, (long)peers[1].pid, ranges[0], NORMAL_BYTES);
+	error = check_initial_sharing(peers);
+	result("C01 initial donor and target share all data pages", error == -KSFT_SKIP ? 0 : error,
+	       error == -KSFT_SKIP ? "proc smaps unavailable" : NULL);
+	return read_byte(&peers[1], 0, 0, source_bytes[0]) ?:
 	       read_byte(&peers[1], 0, 1, source_bytes[1]) ?:
 	       write_byte(&peers[0], 0, 0, 0x41) ?: read_byte(&peers[1], 0, 0, source_bytes[0]) ?:
 	       write_byte(&peers[1], 0, 1, 0x42) ?: read_byte(&peers[0], 0, 1, source_bytes[1]) ?:
@@ -453,6 +498,48 @@ static int address_checks(struct peer peers[2])
 	       action(&peers[1], CHECK_EMPTY, 0, 0) ?:
 	       import_from(&peers[1], &peers[0], IMPORT, 0, 0) ?:
 	       read_byte(&peers[1], 0, 0, source_bytes[0]);
+}
+
+static int reserved_checks(struct peer peers[2])
+{
+	struct smolvm_cow_import_args_v1 args;
+	struct peer *donor = &peers[0], *target = &peers[1];
+	unsigned int i;
+	int error = source_and_destination(peers);
+
+	for (i = 0; !error && i < ARRAY_SIZE(args.reserved); ++i) {
+		error = expect(target, (struct request){ .cmd = IMPORT_RESERVED, .page = i },
+			       donor->pidfd, EINVAL, "IMPORT with a nonzero reserved field") ?:
+			action(target, CHECK_PLACEHOLDER, 0, NORMAL_RANGE);
+		if (!error)
+			printf("# IMPORT reserved[%u] returned EINVAL and left the placeholder empty\n", i);
+	}
+	if (!error)
+		error = import_from(target, donor, IMPORT, 0, 0);
+	for (i = 0; !error && i < ARRAY_SIZE(source_bytes); ++i)
+		error = read_byte(donor, 0, i, source_bytes[i]) ?: read_byte(target, 0, i, source_bytes[i]);
+	return error;
+}
+
+static int read_only_donor(struct peer peers[2])
+{
+	struct peer *donor = &peers[0], *target = &peers[1];
+	int error = source_and_destination(peers) ?:
+		    action(donor, PROTECT_READ, 0, NORMAL_RANGE) ?:
+		    import_from(target, donor, IMPORT, 0, 0);
+
+	if (error)
+		return error;
+	error = action(target, CHECK_READ_ONLY, 0, NORMAL_RANGE) ?:
+		read_byte(target, 0, 0, source_bytes[0]);
+	if (error)
+		return error;
+	printf("# C06 donor pid=%ld and target pid=%ld at hva=%#" PRIxPTR
+	       ", target was r--p and a store raised SIGSEGV/SEGV_ACCERR\n",
+	       (long)donor->pid, (long)target->pid, ranges[0]);
+	return action(target, PROTECT_READ_WRITE, 0, NORMAL_RANGE) ?:
+	       write_byte(target, 0, 0, 0x92) ?: read_byte(target, 0, 0, 0x92) ?:
+	       read_byte(donor, 0, 0, source_bytes[0]);
 }
 
 static int permission_check(struct peer peers[2])
@@ -798,7 +885,8 @@ static int inspect_sharing(uintptr_t address, unsigned int *amount)
 {
 	FILE *maps = fopen("/proc/self/smaps", "re");
 	char line[320];
-	bool in_range = false;
+	unsigned int clean, dirty;
+	bool in_range = false, saw_clean = false;
 	int error = ENODATA;
 
 	if (!maps)
@@ -806,13 +894,19 @@ static int inspect_sharing(uintptr_t address, unsigned int *amount)
 	while (fgets(line, sizeof(line), maps)) {
 		unsigned long start, stop;
 
-		if (sscanf(line, "%lx-%lx", &start, &stop) == 2)
+		if (sscanf(line, "%lx-%lx", &start, &stop) == 2) {
 			in_range = start == address && stop == address + NORMAL_BYTES;
-		else if (in_range && sscanf(line, "Shared_Dirty: %u kB", amount) == 1) {
+			saw_clean = false;
+		} else if (in_range && sscanf(line, "Shared_Clean: %u kB", &clean) == 1) {
+			saw_clean = true;
+		} else if (in_range && saw_clean && sscanf(line, "Shared_Dirty: %u kB", &dirty) == 1) {
+			*amount = clean + dirty;
 			error = 0;
 			break;
 		}
 	}
+	if (ferror(maps))
+		error = errno ?: EIO;
 	fclose(maps);
 	return error;
 }
@@ -912,8 +1006,14 @@ static int do_import(struct request request, int source_fd)
 		.flags = request.cmd == IMPORT_FLAGS ? 1U : 0U,
 	};
 	void *argument = request.cmd == IMPORT_BAD_POINTER ? NULL : &args;
+	long status;
 
-	long status = syscall(cow_nr, SMOLVM_COW_OP_IMPORT, argument, sizeof(args));
+	if (request.cmd == IMPORT_RESERVED) {
+		if (request.page >= ARRAY_SIZE(args.reserved))
+			return ERANGE;
+		args.reserved[request.page] = UINT64_C(1) << 63;
+	}
+	status = syscall(cow_nr, SMOLVM_COW_OP_IMPORT, argument, sizeof(args));
 
 	return status < 0 ? errno : status == 0 ? 0 : EPROTO;
 }
@@ -963,7 +1063,7 @@ close_control:
 	return reply;
 }
 
-static int check_placeholder(uintptr_t address, size_t length)
+static int check_mapping(uintptr_t address, size_t length, const char *expected)
 {
 	FILE *maps = fopen("/proc/self/maps", "re");
 	char line[320], protections[5];
@@ -976,17 +1076,78 @@ static int check_placeholder(uintptr_t address, size_t length)
 
 		if (sscanf(line, "%lx-%lx %4s", &start, &end, protections) != 3 || start != address)
 			continue;
-		error = end == address + length && !strcmp(protections, "---p") ? 0 : EPROTO;
+		error = end == address + length && !strcmp(protections, expected) ? 0 : EPROTO;
+		if (error)
+			fprintf(stderr, "# Expected mapping %#" PRIxPTR "+%zu %s, got %s",
+				address, length, expected, line);
 		break;
 	}
 	fclose(maps);
 	return error;
 }
 
+static int check_untouched(uintptr_t address, size_t length)
+{
+	unsigned char residency[SIGNAL_BYTES / PAGE_BYTES];
+	int error = check_mapping(address, length, "---p");
+	size_t i;
+
+	if (error)
+		return error;
+	/* Inspect the existing VMA without faulting in pages or replacing it. */
+	if (mincore((void *)address, length, residency))
+		return errno;
+	for (i = 0; i < length / PAGE_BYTES; ++i) {
+		if (residency[i] & 1) {
+			fprintf(stderr, "# Placeholder page %zu at %#" PRIxPTR " is resident\n", i, address);
+			return EPROTO;
+		}
+	}
+	return 0;
+}
+
+static sigjmp_buf write_fault;
+
+static void probe_write_fault(int signal, siginfo_t *info, void *context)
+{
+	(void)context;
+	siglongjmp(write_fault, signal == SIGSEGV && info->si_code == SEGV_ACCERR ? 1 : 2);
+}
+
+static int check_read_only(uintptr_t address, size_t length)
+{
+	struct sigaction handler = { .sa_sigaction = probe_write_fault, .sa_flags = SA_SIGINFO };
+	struct sigaction previous;
+	volatile unsigned char *map = (void *)address;
+	int error = check_mapping(address, length, "r--p");
+
+	if (error)
+		return error;
+	if (sigemptyset(&handler.sa_mask) || sigaction(SIGSEGV, NULL, &previous))
+		return errno;
+	switch (sigsetjmp(write_fault, 1)) {
+	case 0:
+		if (sigaction(SIGSEGV, &handler, NULL))
+			return errno;
+		*map = 0;
+		error = EPROTO;
+		break;
+	case 1:
+		error = 0;
+		break;
+	default:
+		error = EPROTO;
+		break;
+	}
+	if (sigaction(SIGSEGV, &previous, NULL))
+		return errno;
+	return error;
+}
+
 static int check_empty(uintptr_t address, size_t length)
 {
 	volatile const unsigned char *map = (void *)address;
-	int error = check_placeholder(address, length);
+	int error = check_mapping(address, length, "---p");
 	size_t i;
 
 	if (error)
@@ -1007,7 +1168,7 @@ static int peer_main(int socket)
 	socklen_t owner_len = sizeof(owner);
 	size_t mapped[2] = { 0, 0 };
 	int pin = -1, sibling = -1;
-	struct reply online = { 0 };
+	struct reply online = { .value = (unsigned int)getpid() };
 
 	if (getsockopt(socket, SOL_SOCKET, SO_PEERCRED, &owner, &owner_len) ||
 	    owner.pid != getppid() || !discover())
@@ -1074,9 +1235,18 @@ static int peer_main(int socket)
 		case WRITE_BYTE:
 			*page = (unsigned char)request.value;
 			break;
+		case PROTECT_READ:
+		case PROTECT_READ_WRITE: {
+			int access = request.cmd == PROTECT_READ ? PROT_READ : PROT_READ | PROT_WRITE;
+
+			if (mprotect((void *)address, length, access))
+				reply.error = errno;
+			break;
+		}
 		case IMPORT:
 		case IMPORT_SHORT:
 		case IMPORT_FLAGS:
+		case IMPORT_RESERVED:
 		case IMPORT_BAD_POINTER:
 			reply.error = do_import(request, fd);
 			break;
@@ -1094,7 +1264,10 @@ static int peer_main(int socket)
 			break;
 		}
 		case CHECK_PLACEHOLDER:
-			reply.error = check_placeholder(address, length);
+			reply.error = check_untouched(address, length);
+			break;
+		case CHECK_READ_ONLY:
+			reply.error = check_read_only(address, length);
 			break;
 		case CHECK_EMPTY:
 			reply.error = check_empty(address, length);
@@ -1161,7 +1334,7 @@ static void run_case(const char *name, int (*test)(struct peer[2]), bool allow, 
 
 int main(int argc, char **argv)
 {
-	struct smolvm_cow_query_v1 query = { 0 };
+	struct smolvm_cow_query_v1 query;
 	unsigned int i;
 	long status;
 
@@ -1182,6 +1355,7 @@ int main(int argc, char **argv)
 	self = argv[0];
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	puts("TAP version 13");
+	memset(&query, 0xa5, sizeof(query));
 	status = syscall(cow_nr, SMOLVM_COW_OP_QUERY, &query, sizeof(query));
 	if (status || query.abi_version != SMOLVM_COW_ABI_VERSION ||
 	    !(query.features & SMOLVM_COW_FEAT_STRICT_NO_COPY) ||
@@ -1192,18 +1366,23 @@ int main(int argc, char **argv)
 		puts("1..1");
 		return 1;
 	}
-	for (i = 0; i < sizeof(query.reserved) / sizeof(query.reserved[0]); ++i)
+	for (i = 0; i < ARRAY_SIZE(query.reserved); ++i)
 		if (query.reserved[i])
 			break;
-	if (i != sizeof(query.reserved) / sizeof(query.reserved[0])) {
+	if (i != ARRAY_SIZE(query.reserved)) {
 		result("K1 QUERY reserved output is zero", EPROTO, NULL);
 		puts("1..1");
 		return 1;
 	}
 	result("K1 QUERY matches the discovered strict 4 KiB ABI", 0, NULL);
+	result("K1 QUERY rejects a short buffer length without writes",
+	       check_query_length(sizeof(query) - 1, EINVAL), NULL);
+	result("K1 QUERY rejects an oversized buffer length without writes",
+	       check_query_length(sizeof(query) + 1, E2BIG), NULL);
 	run_case("C01 independent exec peers copy on write in both directions", isolation, true, NULL);
 	run_case("C02 cold page survives source exit and its pidfd cannot be reused", cold_after_exit, true, NULL);
 	run_case("C03 occupied target, same mm and invalid input are rejected without change", address_checks, true, NULL);
+	run_case("C03 IMPORT rejects each nonzero reserved field and the placeholder is reusable", reserved_checks, true, NULL);
 	run_case("C03 non-dumpable sibling is denied by ptrace credentials", permission_check, false, NULL);
 	run_case("C03 concurrent reverse imports complete on separate ranges", reciprocal, true, NULL);
 	run_case("C04 pinned source is refused and destination remains empty", pin_failure, true,
@@ -1217,6 +1396,7 @@ int main(int argc, char **argv)
 		 "could not establish a THP mapping in this kernel");
 	run_case("C06 shared zero page and unpopulated hole preserve independent writes", zero_and_hole, true, NULL);
 	run_case("C06 repeated imports preserve isolation across anonymous lineage", lineage, true, NULL);
+	run_case("C06 read-only donor import becomes privately writable via mprotect", read_only_donor, true, NULL);
 	result("C06 swap, migration and reclaim", 0, "no forced swap/migration environment supplied");
 	printf("1..%u\n", result_no);
 	return failed ? 1 : 0;
