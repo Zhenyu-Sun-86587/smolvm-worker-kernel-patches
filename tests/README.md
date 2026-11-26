@@ -34,7 +34,7 @@ SKIP before issuing any private syscall.
 | C01 | Independently exec'd peers import the same HVA and preserve writes in both directions. When proc smaps is available, the target reports the four initially shared dirty pages before the writes. |
 | C02 | The target reads a previously untouched page after the source unmaps it and exits. The retained pidfd fails a fresh import. |
 | C03 | An occupied destination, same-mm import, partial range, unknown flags, and bad pointer are rejected. A sibling without credentials cannot import the source. A shared gate starts reciprocal requests concurrently with a bounded wait. |
-| C04 | An available io_uring registered buffer pins the source's last page. The kernel refuses strict import, leaves the original PROT_NONE destination empty, and permits import after unpinning. When enabled, per-task fail-nth must yield ENOMEM while leaving the source and destination intact. A subsequent clean import must succeed. Signal injection is reported as skipped. |
+| C04 | An available io_uring registered buffer pins the source's last page. The kernel refuses strict import, leaves the original PROT_NONE destination empty, and permits import after unpinning. When enabled, per-task fail-nth must yield ENOMEM while leaving the source and destination intact. A subsequent clean import must succeed. The signal case imports 64 MiB, sends SIGKILL only to the owned destination after its page tables grow, and counts only a traced IMPORT exit with EINTR. It then confirms source writes and a clean import into a fresh destination. Missed or unavailable in-flight evidence is reported as skipped. |
 | C06 | Shared and established THP mappings are rejected. Unpopulated holes, shared zero pages, and repeated anonymous imports preserve isolation. THP establishment is skipped when unavailable. Swap, migration, and forced reclaim are reported as skipped. |
 
 `UAPI_DIR` can point at a coordinated header directory during parallel
@@ -49,3 +49,11 @@ It reports coverage only when the kernel consumes the injection and IMPORT
 returns `ENOMEM`. Use the disposable selftest guest's fault configuration
 to admit normal GFP allocation sites. No global failure probability is set
 by the harness.
+
+
+The signal test keeps at most two exec peers alive at once. Its parent
+observes the destination's `VmPTE`, sends the signal by pidfd, and verifies
+the x86_64 syscall number and return value at a ptrace exit stop. The
+threshold exceeds the initial upper-level page table allocations. A kill
+after syscall success does not count. It does not distinguish individual
+PTE rollback stages or validate a KVM writer.
