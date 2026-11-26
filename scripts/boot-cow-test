@@ -91,7 +91,18 @@ case "$mode" in
         echo "SMOLVM_COW_MM_SETUP=$?"
         SMOLVM_COW_TEST_CGROUP="$test_cgroup" /bin/cow-selftest --extended-mm
         ;;
-    kvm) /bin/cow-kvm ;;
+    kvm)
+        trace_instance=/sys/kernel/tracing/instances/smolvm-cow
+        if $bb mount -t tracefs tracefs /sys/kernel/tracing &&
+            $bb mkdir "$trace_instance" && echo 0 >"$trace_instance/tracing_on"; then
+            echo "SMOLVM_COW_KVM_TRACE_SETUP=0"
+            SMOLVM_COW_TRACE_INSTANCE="$trace_instance" /bin/cow-kvm
+        else
+            echo "KVM tests require a private guest tracefs instance at $trace_instance"
+            echo "SMOLVM_COW_KVM_TRACE_SETUP=1"
+            false
+        fi
+        ;;
 esac
 status=$?
 if tainted=$("$bb" cat /proc/sys/kernel/tainted); then echo "${marker}_TAINTED=$tainted"; fi

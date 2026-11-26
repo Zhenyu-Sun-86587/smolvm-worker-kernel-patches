@@ -26,6 +26,9 @@ awk -v mode="$mode" '
             required["live donor keeps its VM and writable memslot"] = 0
             required["read-only anchor and second reader"] = 0
             required["device-thread store, source exit and grandchild import"] = 0
+            spte[1] = "# KVM SPTE donor-before-import writable=1"
+            spte[2] = "# KVM SPTE during-import writable=0"
+            spte[3] = "# KVM SPTE donor-after-import writable=1"
         }
     }
     { sub(/\r$/, "") }
@@ -67,6 +70,23 @@ awk -v mode="$mode" '
         next
     }
     /^SMOLVM_COW_MM_SETUP=0$/ { setup++ }
+    mode == "kvm" && /^SMOLVM_COW_KVM_TRACE_SETUP=/ {
+        trace_setup++
+        if ($0 != "SMOLVM_COW_KVM_TRACE_SETUP=0" || tap) invalid = 1
+        next
+    }
+    mode == "kvm" && /^# KVM SPTE (donor-before-import|during-import|donor-after-import)([[:space:]]|$)/ {
+        if ($0 != spte[++spte_count] || tap != 1 || plan) {
+            print "Unexpected KVM SPTE evidence " $0 > "/dev/stderr"
+            invalid = 1
+        }
+        next
+    }
+    /^SMOLVM_COW_EXTENDED_TAINTED=/ {
+        taint_records++
+        untainted = ($0 == "SMOLVM_COW_EXTENDED_TAINTED=0")
+        next
+    }
     /^SMOLVM_COW_EXTENDED_RESULT=/ {
         result++
         if ($0 != "SMOLVM_COW_EXTENDED_RESULT=0" || plan != 1) invalid = 1
@@ -76,6 +96,14 @@ awk -v mode="$mode" '
         for (prefix in required) {
             if (required[prefix] == 1) continue
             print "Expected one TAP case starting with " prefix > "/dev/stderr"
+            invalid = 1
+        }
+        if (mode == "kvm" && (trace_setup != 1 || spte_count != 3)) {
+            print "KVM acceptance requires private tracefs setup and all three SPTE observations" > "/dev/stderr"
+            invalid = 1
+        }
+        if (taint_records != 1 || !untainted) {
+            print "Extended acceptance requires one SMOLVM_COW_EXTENDED_TAINTED=0 record" > "/dev/stderr"
             invalid = 1
         }
         printf "Extended %s TAP: %d passed, %d failed, %d skipped, %d total\n",
