@@ -1,0 +1,17 @@
+make: Entering directory '/home/dev/workspace/deepfork-smolvm/kernel-cow-k1/kernel-k1-build/linux'
+make[1]: Entering directory '/home/dev/workspace/deepfork-smolvm/kernel-cow-k1/kernel-extended-build/objects-final'
+  GEN     Makefile
+#
+# No change to .config
+#
+make[1]: Leaving directory '/home/dev/workspace/deepfork-smolvm/kernel-cow-k1/kernel-extended-build/objects-final'
+make: Leaving directory '/home/dev/workspace/deepfork-smolvm/kernel-cow-k1/kernel-k1-build/linux'
+make: Entering directory '/home/dev/workspace/deepfork-smolvm/kernel-cow-k1/kernel-k1-build/linux'
+make[1]: Entering directory '/home/dev/workspace/deepfork-smolvm/kernel-cow-k1/kernel-extended-build/objects-final'
+  GEN     Makefile
+  DESCEND objtool
+  INSTALL libsubcmd_headers
+  CALL    /home/dev/workspace/deepfork-smolvm/kernel-cow-k1/kernel-k1-build/linux/scripts/checksyscalls.sh
+Kernel: arch/x86/boot/bzImage is ready  (#1)
+make[1]: Leaving directory '/home/dev/workspace/deepfork-smolvm/kernel-cow-k1/kernel-extended-build/objects-final'
+make: Leaving directory '/home/dev/workspace/deepfork-smolvm/kernel-cow-k1/kernel-k1-build/linux'

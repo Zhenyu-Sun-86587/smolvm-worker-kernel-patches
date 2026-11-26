@@ -1,0 +1,19 @@
+stock_release=6.8.0-151-generic
+TAP version 13
+1..0 # SKIP No matching smolvm CoW ABI at /sys/kernel/smolvm_cow/abi
+k1 discovery_ENOENT=1 private_syscalls=0 exit=4
+TAP version 13
+# KVM API version=12
+# smoke exec pid=85568
+# smoke pid=85568 created VM fd=5 vCPU fd=6 writable slot=1 gpa=0x4000 hva=0x4000000000
+# smoke pid=85568 Guest store/readback page=0 hva=0x4000000000 observed=0x19 expected=0x19
+# smoke pid=85568 Guest load page=0 hva=0x4000000000 observed=0x19 expected=0x19
+# smoke pid=85568 closed VM fd=5 vCPU fd=6
+# smoke pid=85568 exited status=0
+ok 1 - KVM smoke creates an independent VM, vCPU and writable memslot
+ok 2 - QUERY matches the discovered strict 4 KiB CoW ABI # SKIP no matching genuine CoW ABI in sysfs
+ok 3 - live donor keeps its VM and writable memslot across isolated Guest writes # SKIP no matching genuine CoW ABI in sysfs
+ok 4 - read-only anchor and second reader preserve data after child KVM write # SKIP no matching genuine CoW ABI in sysfs
+ok 5 - device-thread store, source exit and grandchild import preserve isolation # SKIP no matching genuine CoW ABI in sysfs
+1..5
+kvm discovery_ENOENT=1 private_syscalls=0 exit=4

@@ -55,4 +55,6 @@ The memory cases check what was swapped, reclaimed, migrated or rejected. The KV
 
 The November 26 K1 candidate passed all required tests on two independent QEMU TCG boots. Both runs recorded 18 passes and one grouped skip for swap, migration and forced reclaim. The report includes the raw serial captures, TAP and artifact checksums. [K1 acceptance record](evidence/k1-2026-11-26/README.md)
 
-The serial log records whether the patched kernel actually booted and which page-isolation tests ran. Nested KVM guest write isolation, VMM held-capture integration, anchors, durable restore, performance and Worker rollback have separate acceptance criteria. Worker installation and bootloader changes are outside the build and selftest scripts.
+The extended candidate passed 23 memory cases on each of two TCG boots and 5 Guest-writer cases on each of two nested AMD KVM boots. The KVM traces record the source writable SPTE before import, its invalidation during import and its restoration on a private Guest write. Read-only anchor isolation, swapped-page rejection, shared-page reclaim and completed NUMA migration have runtime evidence. [Standalone memory and KVM acceptance record](evidence/standalone-2026-11-26/README.md)
+
+VMM held capture, full CPU, device and disk restore, anchor lifecycle, performance and Worker rollback have separate acceptance criteria.

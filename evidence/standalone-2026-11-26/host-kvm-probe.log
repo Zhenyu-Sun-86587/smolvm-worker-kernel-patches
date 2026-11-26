@@ -1,0 +1,3 @@
+host release 6.8.0-151-generic uid/euid 1000 1000 gid 1000 supplementary [993]
+CapEff:	0000000000000000 NoNewPrivs:	1
+KVM_GET_API_VERSION 12 KVM_CREATE_VM fd 4 KVM_CREATE_VCPU fd 5

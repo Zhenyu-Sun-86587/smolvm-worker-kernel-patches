@@ -1,0 +1,85 @@
+TAP version 13
+# KVM API version=12
+# smoke exec pid=48
+# smoke pid=48 created VM fd=5 vCPU fd=6 writable slot=1 gpa=0x4000 hva=0x4000000000
+# smoke pid=48 Guest store/readback page=0 hva=0x4000000000 observed=0x19 expected=0x19
+# smoke pid=48 Guest load page=0 hva=0x4000000000 observed=0x19 expected=0x19
+# smoke pid=48 closed VM fd=5 vCPU fd=6
+# smoke pid=48 exited status=0
+ok 1 - KVM smoke creates an independent VM, vCPU and writable memslot
+# QUERY abi=smolvm_cow_v1 nr=500 features=0x3 page_size=4096
+ok 2 - QUERY matches the discovered strict 4 KiB CoW ABI
+# live-donor exec pid=50
+# live-donor pid=50 created VM fd=4 vCPU fd=6 writable slot=1 gpa=0x4000 hva=0x4000000000
+# live-donor pid=50 Guest store/readback page=0 hva=0x4000000000 observed=0x31 expected=0x31
+# KVM SPTE donor-before-import writable=1
+# live-child exec pid=52
+# holding live-donor pid=50 for import into live-child pid=52
+# live-child pid=52 imported hva=0x4000000000 bytes=8192
+# KVM SPTE during-import writable=0
+# live-donor pid=50 Guest store/readback page=0 hva=0x4000000000 observed=0x42 expected=0x42
+# KVM SPTE donor-after-import writable=1
+# live-child pid=52 created VM fd=4 vCPU fd=6 writable slot=1 gpa=0x4000 hva=0x4000000000
+# live-child pid=52 Guest load page=0 hva=0x4000000000 observed=0x31 expected=0x31
+# live-child pid=52 Guest store/readback page=0 hva=0x4000000000 observed=0x53 expected=0x53
+# live-donor pid=50 Guest load page=0 hva=0x4000000000 observed=0x42 expected=0x42
+# live-child pid=52 closed VM fd=4 vCPU fd=6
+# live-child pid=52 exited status=0
+# live-donor pid=50 closed VM fd=4 vCPU fd=6
+# live-donor pid=50 exited status=0
+ok 3 - live donor keeps its VM and writable memslot across isolated Guest writes
+# anchor exec pid=54
+# anchor pid=54 device-thread store/readback page=0 hva=0x4000000000 observed=0x65 expected=0x65
+# anchor pid=54 maps r--p hva=0x4000000000
+# anchor-child exec pid=56
+# holding anchor pid=54 for import into anchor-child pid=56
+# anchor-child pid=56 imported hva=0x4000000000 bytes=8192
+# anchor-child pid=56 maps r--p hva=0x4000000000
+# anchor-reader exec pid=57
+# holding anchor pid=54 for import into anchor-reader pid=57
+# anchor-reader pid=57 imported hva=0x4000000000 bytes=8192
+# anchor-reader pid=57 maps r--p hva=0x4000000000
+# anchor-child pid=56 mprotect read-write hva=0x4000000000
+# anchor-child pid=56 created VM fd=5 vCPU fd=7 writable slot=1 gpa=0x4000 hva=0x4000000000
+# anchor-child pid=56 Guest load page=0 hva=0x4000000000 observed=0x65 expected=0x65
+# anchor-child pid=56 Guest store/readback page=0 hva=0x4000000000 observed=0x76 expected=0x76
+# anchor pid=54 userspace load page=0 hva=0x4000000000 observed=0x65 expected=0x65
+# anchor-reader pid=57 userspace load page=0 hva=0x4000000000 observed=0x65 expected=0x65
+# anchor-reader pid=57 mprotect read-write hva=0x4000000000
+# anchor-reader pid=57 created VM fd=5 vCPU fd=6 writable slot=1 gpa=0x4000 hva=0x4000000000
+# anchor-reader pid=57 Guest load page=0 hva=0x4000000000 observed=0x65 expected=0x65
+# anchor-reader pid=57 closed VM fd=5 vCPU fd=6
+# anchor-reader pid=57 exited status=0
+# anchor-child pid=56 closed VM fd=5 vCPU fd=7
+# anchor-child pid=56 exited status=0
+# anchor pid=54 exited status=0
+ok 4 - read-only anchor and second reader preserve data after child KVM write
+# lineage-source exec pid=60
+# lineage-source pid=60 created VM fd=5 vCPU fd=6 writable slot=1 gpa=0x4000 hva=0x4000000000
+# lineage-source pid=60 Guest store/readback page=0 hva=0x4000000000 observed=0x87 expected=0x87
+# lineage-source pid=60 Guest store/readback page=1 hva=0x4000001000 observed=0x88 expected=0x88
+# lineage-child exec pid=62
+# holding lineage-source pid=60 for import into lineage-child pid=62
+# lineage-child pid=62 imported hva=0x4000000000 bytes=8192
+# lineage-child pid=62 created VM fd=5 vCPU fd=7 writable slot=1 gpa=0x4000 hva=0x4000000000
+# lineage-source pid=60 device-thread store/readback page=1 hva=0x4000001000 observed=0x98 expected=0x98
+# lineage-source pid=60 Guest load page=1 hva=0x4000001000 observed=0x98 expected=0x98
+# lineage-source pid=60 closed VM fd=5 vCPU fd=6
+# lineage-source pid=60 exited status=0
+# lineage-child pid=62 Guest load page=1 hva=0x4000001000 observed=0x88 expected=0x88
+# lineage-child pid=62 Guest store/readback page=0 hva=0x4000000000 observed=0xa7 expected=0xa7
+# lineage-grandchild exec pid=65
+# holding lineage-child pid=62 for import into lineage-grandchild pid=65
+# lineage-grandchild pid=65 imported hva=0x4000000000 bytes=8192
+# lineage-grandchild pid=65 created VM fd=5 vCPU fd=7 writable slot=1 gpa=0x4000 hva=0x4000000000
+# lineage-child pid=62 Guest store/readback page=0 hva=0x4000000000 observed=0xb7 expected=0xb7
+# lineage-grandchild pid=65 Guest load page=0 hva=0x4000000000 observed=0xa7 expected=0xa7
+# lineage-grandchild pid=65 Guest load page=1 hva=0x4000001000 observed=0x88 expected=0x88
+# lineage-grandchild pid=65 Guest store/readback page=0 hva=0x4000000000 observed=0xc7 expected=0xc7
+# lineage-child pid=62 Guest load page=0 hva=0x4000000000 observed=0xb7 expected=0xb7
+# lineage-grandchild pid=65 closed VM fd=5 vCPU fd=7
+# lineage-grandchild pid=65 exited status=0
+# lineage-child pid=62 closed VM fd=5 vCPU fd=7
+# lineage-child pid=62 exited status=0
+ok 5 - device-thread store, source exit and grandchild import preserve isolation
+1..5
