@@ -32,7 +32,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define ABI_PATH "/sys/kernel/smolvm_cow/abi"
+#include "cow_abi.h"
+
 #define PAGE_BYTES 4096UL
 #define NORMAL_BYTES (4 * PAGE_BYTES)
 #define HUGE_BYTES (2UL << 20)
@@ -116,34 +117,7 @@ struct peer {
 
 static bool discover(void)
 {
-	static const char prefix[] = "abi_id=" SMOLVM_COW_ABI_ID "\nsyscall_nr=";
-	static const char suffix[] = "\nlayout_sha256=" COW_UAPI_SHA "\n";
-	struct statfs fs;
-	char marker[256], *end, *number;
-	ssize_t size;
-	int fd;
-	bool ok = false;
-
-	fd = open(ABI_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-	if (fd < 0)
-		return false;
-	if (fstatfs(fd, &fs) || fs.f_type != SYSFS_MAGIC)
-		goto done;
-	size = read(fd, marker, sizeof(marker) - 1);
-	if (size <= 0 || size == (ssize_t)(sizeof(marker) - 1))
-		goto done;
-	marker[size] = '\0';
-	if (strncmp(marker, prefix, sizeof(prefix) - 1))
-		goto done;
-	number = marker + sizeof(prefix) - 1;
-	if (*number < '1' || *number > '9')
-		goto done;
-	errno = 0;
-	cow_nr = strtol(number, &end, 10);
-	ok = !errno && cow_nr == COW_EXPECTED_NR && !strcmp(end, suffix);
-done:
-	close(fd);
-	return ok;
+	return cow_abi_discover(&cow_nr);
 }
 
 static void result(const char *name, int error, const char *skip)

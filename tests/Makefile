@@ -7,6 +7,7 @@ STATIC ?= 1
 
 UAPI = $(UAPI_DIR)/linux/smolvm_cow.h
 BIN = $(BUILD_DIR)/smolvm-cow-k1
+KVM_BIN = $(BUILD_DIR)/smolvm-cow-kvm
 WARNINGS = -Wall -Wextra -Werror
 
 ifeq ($(STATIC),1)
@@ -15,9 +16,13 @@ endif
 
 .PHONY: all check clean
 
-all: $(BIN)
+all: $(BIN) $(KVM_BIN)
 
-$(BIN): cow_k1.c $(UAPI) $(SYSCALL_SOURCE) Makefile
+$(BIN): cow_k1.c
+$(KVM_BIN): cow_kvm.c cow_kvm_guest.S
+$(KVM_BIN): THREAD_FLAGS = -pthread
+
+$(BIN) $(KVM_BIN): cow_abi.h $(UAPI) $(SYSCALL_SOURCE) Makefile
 	mkdir -p $(BUILD_DIR)
 	@set -e; \
 	nr=$$(awk '$$2 == "64" && $$3 == "smolvm_cow" && $$4 == "sys_smolvm_cow" { sub(/^\+/, "", $$1); print $$1 }' "$(SYSCALL_SOURCE)"); \
@@ -25,10 +30,10 @@ $(BIN): cow_k1.c $(UAPI) $(SYSCALL_SOURCE) Makefile
 	digest=$$(sha256sum "$(UAPI)"); digest=$${digest%% *}; \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -std=gnu11 -I$(UAPI_DIR) \
 		"-DCOW_UAPI_SHA=\"$$digest\"" "-DCOW_EXPECTED_NR=$$nr" \
-		$(LINK_STATIC) $(LDFLAGS) -o $@ $< $(LDLIBS)
+		$(THREAD_FLAGS) $(LINK_STATIC) $(LDFLAGS) -o $@ $(filter %.c %.S,$^) $(LDLIBS)
 
 check: $(BIN)
 	@$(BIN); code=$$?; test $$code -eq 0 || test $$code -eq 4
 
 clean:
-	rm -f $(BIN)
+	rm -f $(BIN) $(KVM_BIN)
