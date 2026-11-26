@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# != 4 ]]; then echo "Usage: $0 k1|extended prepared-tree build-directory new-kernel-bundle.tar.gz" >&2; exit 2; fi
+profile=$1
+shift
+case "$profile" in
+    k1|extended) ;;
+    *) echo "Unknown kernel profile: $profile" >&2; exit 2 ;;
+esac
+repo=$(cd "$(dirname "$0")/.." && pwd)
+src=$(realpath -e "$1")
+out=$(realpath -e "$2")
+bundle=$(realpath -m "$3")
+[[ ! -e "$bundle" && ! -L "$bundle" ]] || { echo "Bundle already exists: $bundle" >&2; exit 1; }
+(cd "$repo" && sha256sum --quiet -c "$src/.smolvm-k1-patches")
+cmp "$src/include/uapi/linux/smolvm_cow.h" "$repo/uapi/linux/smolvm_cow.h"
+release=$(cat "$out/include/config/kernel.release")
+[[ "$release" == "6.18.65-smolvm-cow-$profile" ]] || { echo "Unexpected kernel release $release" >&2; exit 1; }
+grep -qx 'CONFIG_SMOLVM_COW_IMPORT=y' "$out/.config"
+nr=$(awk '$1 == "#define" && $2 == "__NR_smolvm_cow" {print $3}' "$out/arch/x86/include/generated/uapi/asm/unistd_64.h")
+[[ "$nr" =~ ^[0-9]+$ ]] || { echo 'Missing unique generated syscall number' >&2; exit 1; }
+mkdir -p "$(dirname "$bundle")"
+stage=$(mktemp -d "$(dirname "$bundle")/.pack-k1.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+dir="$stage/smolvm-kernel-$profile"
+mkdir -p "$dir"/{boot,include/linux,patches}
+cp "$out/arch/x86/boot/bzImage" "$dir/boot/"
+cp "$out/.config" "$dir/boot/config"
+cp "$repo/uapi/linux/smolvm_cow.h" "$dir/include/linux/"
+cp "$repo"/patches/*.patch "$dir/patches/"
+cp "$src/COPYING" "$src/LICENSES/preferred/GPL-2.0" "$dir/"
+printf '%s\n' "$release" > "$dir/kernel.release"
+printf '%s\n' '4700e3adf3b24b39dd4929e9c6d62811ba3ccea8' > "$dir/linux.commit"
+hash=$(sha256sum < "$dir/include/linux/smolvm_cow.h")
+printf 'abi_id=smolvm_cow_v1\nsyscall_nr=%s\nlayout_sha256=%s\n' "$nr" "${hash%% *}" > "$dir/abi"
+(cd "$dir" && find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >SHA256SUMS)
+tar -C "$stage" --sort=name --mtime=@0 --numeric-owner --owner=0 --group=0 -czf "$stage/result" smolvm-kernel-k1
+ln -- "$stage/result" "$bundle"
