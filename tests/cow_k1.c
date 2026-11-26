@@ -244,6 +244,7 @@ static int wait_child(struct peer *peer)
 
 static int spawn(struct peer *peer)
 {
+	pid_t parent = getpid();
 	int pair[2];
 	char fd_arg[16];
 
@@ -259,7 +260,8 @@ static int spawn(struct peer *peer)
 	}
 	if (!peer->pid) {
 		close(pair[0]);
-		if (fcntl(pair[1], F_SETFD, 0))
+		if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0UL, 0UL, 0UL) ||
+		    getppid() != parent || fcntl(pair[1], F_SETFD, 0))
 			_exit(126);
 		snprintf(fd_arg, sizeof(fd_arg), "%d", pair[1]);
 		execlp(self, self, "--internal-peer", fd_arg, (char *)NULL);
@@ -692,6 +694,8 @@ close_status:
 static int signal_during_import(struct peer peers[2])
 {
 	struct peer *source = &peers[0], *target = &peers[1];
+	const unsigned int middle = SIGNAL_BYTES / PAGE_BYTES / 2 + 1;
+	const unsigned int last = SIGNAL_BYTES / PAGE_BYTES - 1;
 	bool attached = false, proof = false;
 	unsigned int attempt;
 	int error = action(source, PREPARE_SOURCE, 0, SIGNAL_RANGE);
@@ -701,8 +705,8 @@ static int signal_during_import(struct peer peers[2])
 
 		if (!attached) {
 			if (ptrace(PTRACE_SEIZE, target->pid, NULL,
-				   (void *)(uintptr_t)PTRACE_O_TRACEEXIT) < 0)
-				return errno == EPERM || errno == EINVAL ? -KSFT_SKIP : errno;
+				   (void *)(uintptr_t)(PTRACE_O_TRACEEXIT | PTRACE_O_EXITKILL)) < 0)
+				return errno == EPERM || errno == EINVAL || errno == ENOSYS ? -KSFT_SKIP : errno;
 			attached = true;
 		}
 		error = try_interrupt(target, source, &killed, &proof);
@@ -721,12 +725,14 @@ static int signal_during_import(struct peer peers[2])
 		return error ?: -KSFT_SKIP;
 
 	return read_byte(source, 0, 0, source_bytes[0]) ?:
-	       read_byte(source, 0, 3, source_bytes[3]) ?:
+	       read_byte(source, 0, middle, source_bytes[middle % sizeof(source_bytes)]) ?:
+	       read_byte(source, 0, last, source_bytes[last % sizeof(source_bytes)]) ?:
 	       write_byte(source, 0, 0, 0xb3) ?:
 	       action(target, PREPARE_PLACEHOLDER, 0, SIGNAL_RANGE) ?:
 	       expect(target, (struct request){ .cmd = IMPORT, .profile = SIGNAL_RANGE },
 		      source->pidfd, 0, "IMPORT into fresh destination") ?:
-	       read_byte(target, 0, 0, 0xb3) ?: read_byte(target, 0, 3, source_bytes[3]) ?:
+	       read_byte(target, 0, 0, 0xb3) ?:
+	       read_byte(target, 0, last, source_bytes[last % sizeof(source_bytes)]) ?:
 	       write_byte(target, 0, 1, 0xb4) ?: read_byte(source, 0, 1, source_bytes[1]);
 }
 
@@ -1018,13 +1024,16 @@ static int peer_main(int socket)
 
 		if (error == EPIPE)
 			break;
-		if (error || request.range >= 2 || request.page >= NORMAL_BYTES / PAGE_BYTES)
+		if (error || request.range >= 2)
 			return 1;
 		if (request.cmd == EXIT)
 			break;
 		address = ranges[request.range];
 		length = request_bytes(request.cmd == PREPARE_THP ? THP_RANGE : request.profile);
 		if (!length)
+			return 1;
+		if ((request.cmd == READ_BYTE || request.cmd == WRITE_BYTE || request.cmd == PIN_OWN_PAGE) &&
+		    request.page >= mapped[request.range] / PAGE_BYTES)
 			return 1;
 		page = (void *)(address + request.page * PAGE_BYTES);
 		switch (request.cmd) {
