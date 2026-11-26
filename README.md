@@ -36,4 +36,6 @@ The runner checks the numbered TAP results and plan in the serial log. A skipped
 
 ## Verification boundary
 
+The November 26 K1 candidate passed all required tests on two independent QEMU TCG boots. Both runs recorded 18 passes and one grouped skip for swap, migration and forced reclaim. The report includes the raw serial captures, TAP and artifact checksums. [K1 acceptance record](evidence/k1-2026-11-26/README.md)
+
 The serial log records whether the patched kernel actually booted and which page-isolation tests ran. Nested KVM guest write isolation, VMM held-capture integration, anchors, durable restore, performance and Worker rollback have separate acceptance criteria. Worker installation and bootloader changes are outside the build and selftest scripts.

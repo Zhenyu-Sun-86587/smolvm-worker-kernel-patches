@@ -1,0 +1,131 @@
+TAP version 13
+ok 1 - K1 QUERY matches the discovered strict 4 KiB ABI
+# QUERY size=47 returned -1, kernel result -22, expected -22
+ok 2 - K1 QUERY rejects a short buffer length without writes
+# QUERY size=49 returned -1, kernel result -7, expected -7
+ok 3 - K1 QUERY rejects an oversized buffer length without writes
+# C01 donor exec pid=44 target exec pid=45 same hva=0x4000000000 bytes=16384
+# C01 smaps shared clean + dirty donor_kib=16 target_kib=16 expected_kib=16
+ok 4 - C01 initial donor and target share all data pages
+# pid=45 read hva=0x4000000000 value=0x29
+# pid=45 read hva=0x4000001000 value=0x54
+# pid=44 wrote hva=0x4000000000 value=0x41
+# pid=45 read hva=0x4000000000 value=0x29
+# pid=45 wrote hva=0x4000001000 value=0x42
+# pid=44 read hva=0x4000001000 value=0x54
+# pid=45 wrote hva=0x4000000000 value=0x43
+# pid=44 read hva=0x4000000000 value=0x41
+# pid=44 wrote hva=0x4000001000 value=0x44
+# pid=45 read hva=0x4000001000 value=0x42
+ok 5 - C01 independent exec peers copy on write in both directions
+# pid=48 read hva=0x4000003000 value=0xd1
+# pid=48 wrote hva=0x4000003000 value=0xa7
+# pid=48 read hva=0x4000003000 value=0xa7
+# IMPORT pid=48 hva=0x4000400000 returned -3 (No such process)
+ok 6 - C02 cold page survives source exit and its pidfd cannot be reused
+# pid=50 wrote hva=0x4000000000 value=0x51
+# IMPORT pid=50 hva=0x4000000000 returned -17 (File exists)
+# pid=50 read hva=0x4000000000 value=0x51
+# pid=49 read hva=0x4000000000 value=0x29
+# IMPORT pid=50 hva=0x4000000000 returned -22 (Invalid argument)
+# IMPORT pid=50 hva=0x4000000000 returned -22 (Invalid argument)
+# IMPORT pid=50 hva=0x4000000000 returned -22 (Invalid argument)
+# IMPORT pid=50 hva=0x4000000000 returned -14 (Bad address)
+# pid=50 read hva=0x4000000000 value=0x29
+ok 7 - C03 occupied target, same mm and invalid input are rejected without change
+# IMPORT with a nonzero reserved field pid=52 hva=0x4000000000 returned -22 (Invalid argument)
+# IMPORT reserved[0] returned EINVAL and left the placeholder empty
+# IMPORT with a nonzero reserved field pid=52 hva=0x4000000000 returned -22 (Invalid argument)
+# IMPORT reserved[1] returned EINVAL and left the placeholder empty
+# IMPORT with a nonzero reserved field pid=52 hva=0x4000000000 returned -22 (Invalid argument)
+# IMPORT reserved[2] returned EINVAL and left the placeholder empty
+# IMPORT with a nonzero reserved field pid=52 hva=0x4000000000 returned -22 (Invalid argument)
+# IMPORT reserved[3] returned EINVAL and left the placeholder empty
+# pid=51 read hva=0x4000000000 value=0x29
+# pid=52 read hva=0x4000000000 value=0x29
+# pid=51 read hva=0x4000001000 value=0x54
+# pid=52 read hva=0x4000001000 value=0x54
+# pid=51 read hva=0x4000002000 value=0x83
+# pid=52 read hva=0x4000002000 value=0x83
+# pid=51 read hva=0x4000003000 value=0xd1
+# pid=52 read hva=0x4000003000 value=0xd1
+ok 8 - C03 IMPORT rejects each nonzero reserved field and the placeholder is reusable
+# IMPORT pid=54 hva=0x4000000000 returned -13 (Permission denied)
+# pid=53 read hva=0x4000000000 value=0x29
+ok 9 - C03 non-dumpable sibling is denied by ptrace credentials
+# pid=55 read hva=0x4000402000 value=0x83
+# pid=56 read hva=0x4000002000 value=0x83
+ok 10 - C03 concurrent reverse imports complete on separate ranges
+# IMPORT pid=58 hva=0x4000000000 returned -16 (Device or resource busy)
+# pid=57 read hva=0x4000000000 value=0x29
+# pid=57 read hva=0x4000003000 value=0xd1
+# pid=58 read hva=0x4000003000 value=0xd1
+ok 11 - C04 pinned source is refused and destination remains empty
+# IMPORT returned -12 (ENOMEM) at scoped fail-nth 2
+# pid=60 read hva=0x4000000000 value=0x29
+# pid=60 read hva=0x4000003000 value=0xd1
+# pid=61 read hva=0x4000000000 value=0x29
+# pid=61 read hva=0x4000003000 value=0xd1
+ok 12 - C04 scoped allocation failure leaves an empty, reusable destination
+# PTRACE_EVENT_EXIT pid=63 IMPORT syscall nr=500 returned -4 (-EINTR)
+# interrupted IMPORT after VmPTE grew by 32 kB
+# pid=62 read hva=0x4000000000 value=0x29
+# pid=62 read hva=0x4002001000 value=0x54
+# pid=62 read hva=0x4003fff000 value=0xd1
+# pid=62 wrote hva=0x4000000000 value=0xb3
+# pid=64 read hva=0x4000000000 value=0xb3
+# pid=64 read hva=0x4003fff000 value=0xd1
+# pid=64 wrote hva=0x4000001000 value=0xb4
+# pid=62 read hva=0x4000001000 value=0x54
+ok 13 - C04 SIGKILL interrupts IMPORT after page-table installation starts
+# C06 source mapping hva=0x4000000000 bytes=16384 rw-s
+# IMPORT pid=66 hva=0x4000000000 returned -95 (Operation not supported)
+# pid=65 read hva=0x4000002000 value=0x83
+ok 14 - C06 shared mapping is rejected without data in the destination
+# C06 source hva=0x4000000000 smaps AnonHugePages=2048 KiB
+# IMPORT of hugepage pid=68 hva=0x4000000000 returned -95 (Operation not supported)
+# pid=67 read hva=0x4000002000 value=0x83
+ok 15 - C06 real THP mapping is rejected without data in the destination
+# C06 source hva=0x4000000000 mincore pages 0-3=1,0,1,0
+# C06 source hva=0x4000000000 smaps Anonymous=4 KiB
+# pid=70 read hva=0x4000000000 value=0x29
+# pid=70 read hva=0x4000002000 value=0x00
+# pid=70 read hva=0x4000003000 value=0x00
+# pid=70 wrote hva=0x4000002000 value=0xb1
+# pid=69 read hva=0x4000002000 value=0x00
+# pid=69 wrote hva=0x4000003000 value=0xb2
+# pid=70 read hva=0x4000003000 value=0x00
+ok 16 - C06 shared zero page and unpopulated hole preserve independent writes
+# pid=72 read hva=0x4000000000 value=0x29
+# pid=72 wrote hva=0x4000000000 value=0x61
+# pid=71 read hva=0x4000000000 value=0x29
+# pid=71 read hva=0x4000000000 value=0x61
+# pid=71 wrote hva=0x4000000000 value=0x62
+# pid=72 read hva=0x4000000000 value=0x61
+# pid=72 read hva=0x4000000000 value=0x62
+# pid=72 wrote hva=0x4000000000 value=0x63
+# pid=71 read hva=0x4000000000 value=0x62
+# pid=71 read hva=0x4000000000 value=0x63
+# pid=71 wrote hva=0x4000000000 value=0x64
+# pid=72 read hva=0x4000000000 value=0x63
+# pid=72 read hva=0x4000000000 value=0x64
+# pid=72 wrote hva=0x4000000000 value=0x65
+# pid=71 read hva=0x4000000000 value=0x64
+# pid=71 read hva=0x4000000000 value=0x65
+# pid=71 wrote hva=0x4000000000 value=0x66
+# pid=72 read hva=0x4000000000 value=0x65
+# pid=72 read hva=0x4000000000 value=0x66
+# pid=72 wrote hva=0x4000000000 value=0x67
+# pid=71 read hva=0x4000000000 value=0x66
+# pid=71 read hva=0x4000000000 value=0x67
+# pid=71 wrote hva=0x4000000000 value=0x68
+# pid=72 read hva=0x4000000000 value=0x67
+ok 17 - C06 repeated imports preserve isolation across anonymous lineage
+# pid=74 read hva=0x4000000000 value=0x29
+# C06 donor pid=73 and target pid=74 at hva=0x4000000000, target was r--p and a store raised SIGSEGV/SEGV_ACCERR
+# pid=74 wrote hva=0x4000000000 value=0x92
+# pid=74 read hva=0x4000000000 value=0x92
+# pid=73 read hva=0x4000000000 value=0x29
+ok 18 - C06 read-only donor import becomes privately writable via mprotect
+ok 19 - C06 swap, migration and reclaim # SKIP no forced swap/migration environment supplied
+1..19
