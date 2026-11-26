@@ -34,6 +34,23 @@ The kernel bundle contains its resolved configuration, ABI record, UAPI header, 
 
 The runner checks the numbered TAP results and plan in the serial log. A skipped sharing, pin, allocation-failure or signal test fails K1 acceptance. The runner permits an unavailable THP mapping and the explicitly deferred swap, migration and reclaim case, and reports the number skipped.
 
+## Running standalone memory and KVM tests
+
+The extended kernel boots in a disposable QEMU VM. The memory suite uses software emulation, two NUMA nodes and a guest-local zram swap device. The KVM suite needs a host process with access to `/dev/kvm` and nested virtualization enabled. Its runner starts QEMU with hardware acceleration and exposes the host CPU to the candidate. Inside that candidate, separately exec'd processes create their own VMs and run x86 Guest instructions.
+
+From the same build directory, use a fresh kernel output directory for this profile. Each runner takes the static binary for its suite and writes the full guest console to the specified file.
+
+```sh
+"$repo/scripts/build-kernel" "$PWD/linux" "$PWD/objects-extended" extended
+make -C "$repo/tests" BUILD_DIR="$PWD/tools-extended" SYSCALL_SOURCE="$PWD/linux/arch/x86/entry/syscalls/syscall_64.tbl"
+image="$PWD/objects-extended/arch/x86/boot/bzImage"
+"$repo/scripts/run-extended" mm "$image" tools-extended/smolvm-cow-k1 mm-serial.log
+"$repo/scripts/run-extended" kvm "$image" tools-extended/smolvm-cow-kvm kvm-serial.log
+"$repo/scripts/package-kernel" extended linux objects-extended smolvm-kernel-extended.tar.gz
+```
+
+The memory cases check what was swapped, reclaimed, migrated or rejected. The KVM cases check source and child Guest stores, a read-only anchor with two readers, a device-thread store and source exit. [Memory test details](tests/README-mm.md) · [KVM test details](tests/README-kvm.md)
+
 ## Verification boundary
 
 The November 26 K1 candidate passed all required tests on two independent QEMU TCG boots. Both runs recorded 18 passes and one grouped skip for swap, migration and forced reclaim. The report includes the raw serial captures, TAP and artifact checksums. [K1 acceptance record](evidence/k1-2026-11-26/README.md)

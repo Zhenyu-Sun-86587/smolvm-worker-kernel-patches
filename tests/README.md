@@ -29,6 +29,8 @@ of the UAPI header, and native syscall number used at build time. After
 the match it uses the published syscall number to issue QUERY. A stock
 kernel should report SKIP before issuing any private syscall.
 
+The default invocation runs the portable K1 cases below. The disposable extended profile supplies swap, NUMA placement and a dedicated memory cgroup for `--extended-mm`. The separate `smolvm-cow-kvm` executable exercises Guest writers through the candidate kernel's KVM device. [Extended memory tests](README-mm.md) · [KVM tests](README-kvm.md)
+
 | Case | Evidence |
 | --- | --- |
 | QUERY | The exact length returns the v1 layout and overwrites the reserved output with zeroes. One byte short returns `EINVAL` and one byte over returns `E2BIG`. Both errors leave the sentinel bytes intact. |
