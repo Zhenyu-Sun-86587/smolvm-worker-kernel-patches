@@ -33,6 +33,7 @@
 #define HUGE_BYTES (2UL << 20)
 #define WAIT_MS 5000
 #define KSFT_SKIP 4
+#define MAX_FAULT_POINTS 16U
 
 #ifndef MADV_COLLAPSE
 #define MADV_COLLAPSE 25
@@ -65,6 +66,7 @@ enum command {
 	IMPORT_SHORT,
 	IMPORT_FLAGS,
 	IMPORT_BAD_POINTER,
+	IMPORT_FAULT,
 	CHECK_EMPTY,
 	PIN_OWN_PAGE,
 	UNPIN_OWN_PAGE,
@@ -118,7 +120,7 @@ static bool discover(void)
 		goto done;
 	errno = 0;
 	cow_nr = strtol(number, &end, 10);
-	ok = !errno && cow_nr > 0 && cow_nr <= INT_MAX && !strcmp(end, suffix);
+	ok = !errno && cow_nr == COW_EXPECTED_NR && !strcmp(end, suffix);
 done:
 	close(fd);
 	return ok;
@@ -499,6 +501,41 @@ static int pin_failure(struct peer peers[2])
 	       read_byte(&peers[1], 0, 3, source_bytes[3]);
 }
 
+static int allocation_failure(struct peer peers[2])
+{
+	struct reply reply;
+	unsigned int nth;
+	int error = action(&peers[0], PREPARE_SOURCE, 0, 0);
+
+	for (nth = 1; !error && nth <= MAX_FAULT_POINTS; ++nth) {
+		error = action(&peers[1], PREPARE_PLACEHOLDER, 0, 0) ?:
+			call(&peers[1], (struct request){ .cmd = IMPORT_FAULT, .value = (int)nth },
+			     peers[0].pidfd, &reply);
+		if (error)
+			break;
+		if (reply.value == UINT_MAX) {
+			if (reply.error == ENOENT || reply.error == EACCES || reply.error == EPERM ||
+			    reply.error == EOPNOTSUPP || reply.error == EROFS)
+				return -KSFT_SKIP;
+			return reply.error ?: EPROTO;
+		}
+		if (reply.error == ENOMEM && reply.value == 0) {
+			printf("# IMPORT returned ENOMEM at scoped fail-nth %u\n", nth);
+			return read_byte(&peers[0], 0, 0, source_bytes[0]) ?:
+			       read_byte(&peers[0], 0, 3, source_bytes[3]) ?:
+			       action(&peers[1], CHECK_EMPTY, 0, 0) ?:
+			       import_from(&peers[1], &peers[0], IMPORT, 0, 0) ?:
+			       read_byte(&peers[1], 0, 0, source_bytes[0]) ?:
+			       read_byte(&peers[1], 0, 3, source_bytes[3]);
+		}
+		if (reply.error && !(reply.error == EFAULT && reply.value == 0))
+			return reply.error;
+		if (reply.value > 0)
+			break;
+	}
+	return error ?: -KSFT_SKIP;
+}
+
 static int shared_mapping(struct peer peers[2])
 {
 	return action(&peers[0], PREPARE_SHARED, 0, 0) ?:
@@ -667,6 +704,51 @@ static int do_import(struct request request, int source_fd)
 	return status < 0 ? errno : status == 0 ? 0 : EPROTO;
 }
 
+static struct reply inject_allocation(struct request request, int source)
+{
+	struct reply reply = { .value = UINT_MAX };
+	struct statfs fs;
+	char control[32], *end;
+	unsigned long remaining;
+	int fail_nth, len, outcome;
+	ssize_t read_size;
+
+	fail_nth = open("/proc/self/fail-nth", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+	if (fail_nth < 0) {
+		reply.error = errno;
+		return reply;
+	}
+	if (fstatfs(fail_nth, &fs) || fs.f_type != PROC_SUPER_MAGIC) {
+		reply.error = EOPNOTSUPP;
+		goto close_control;
+	}
+
+	len = snprintf(control, sizeof(control), "%d", request.value);
+	if (write(fail_nth, control, (size_t)len) != len) {
+		reply.error = errno ?: EIO;
+		goto close_control;
+	}
+	/* Keep IMPORT as the only syscall between arming and reading the counter. */
+	outcome = do_import(request, source);
+	read_size = pread(fail_nth, control, sizeof(control) - 1, 0);
+	if (write(fail_nth, "0", 1) != 1 || read_size < 1) {
+		reply.error = errno ?: EIO;
+		goto close_control;
+	}
+	control[read_size] = '\0';
+	errno = 0;
+	remaining = strtoul(control, &end, 10);
+	if (errno || end == control || (*end != '\n' && *end) || remaining >= UINT_MAX) {
+		reply.error = EPROTO;
+		goto close_control;
+	}
+	reply.error = outcome;
+	reply.value = (unsigned int)remaining;
+close_control:
+	close(fail_nth);
+	return reply;
+}
+
 static int check_empty(uintptr_t address, size_t length)
 {
 	volatile const unsigned char *map = (void *)address;
@@ -771,6 +853,9 @@ static int peer_main(int socket)
 		case IMPORT_FLAGS:
 		case IMPORT_BAD_POINTER:
 			reply.error = do_import(request, fd);
+			break;
+		case IMPORT_FAULT:
+			reply = inject_allocation(request, fd);
 			break;
 		case IMPORT_REVERSE: {
 			uint64_t start;
@@ -894,7 +979,9 @@ int main(int argc, char **argv)
 	run_case("C03 concurrent reverse imports complete on separate ranges", reciprocal, true, NULL);
 	run_case("C04 pinned source is refused and destination remains empty", pin_failure, true,
 		 "own io_uring buffer registration unavailable");
-	result("C04 allocator and signal interruption", 0, "no per-task fault injection configured");
+	run_case("C04 scoped allocation failure leaves an empty, reusable destination", allocation_failure, true,
+		 "no qualifying IMPORT allocation fault");
+	result("C04 signal interruption", 0, "no in-flight interruption observed");
 	run_case("C06 shared mapping is rejected without data in the destination", shared_mapping, true, NULL);
 	run_case("C06 real THP mapping is rejected without data in the destination", thp_rejection, true,
 		 "could not establish a THP mapping in this kernel");
