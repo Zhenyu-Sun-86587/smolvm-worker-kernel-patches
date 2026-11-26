@@ -34,5 +34,5 @@ printf '%s\n' '4700e3adf3b24b39dd4929e9c6d62811ba3ccea8' > "$dir/linux.commit"
 hash=$(sha256sum < "$dir/include/linux/smolvm_cow.h")
 printf 'abi_id=smolvm_cow_v1\nsyscall_nr=%s\nlayout_sha256=%s\n' "$nr" "${hash%% *}" > "$dir/abi"
 (cd "$dir" && find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >SHA256SUMS)
-tar -C "$stage" --sort=name --mtime=@0 --numeric-owner --owner=0 --group=0 -czf "$stage/result" smolvm-kernel-k1
+tar -C "$stage" --sort=name --mtime=@0 --numeric-owner --owner=0 --group=0 -czf "$stage/result" "smolvm-kernel-$profile"
 ln -- "$stage/result" "$bundle"
