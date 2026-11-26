@@ -1,0 +1,576 @@
+From: smolvm kernel workgroup <kernel@smolvm.local>
+Subject: [PATCH 2/4] mm: import one private anonymous VMA using strict CoW
+
+Authorize the donor through its process pidfd and attach-mode ptrace
+checks.
+Keep the target's existing anonymous PROT_NONE VMA and charge its private
+write budget, including for a read-only donor anchor. Reuse the fork page
+walk, anon-vma linkage, and small-folio rmap helpers. Check pin and entry
+types at each installation and keep destination PTEs inaccessible until
+source CPU and secondary translations have been synchronized.
+
+The caller supplies the donor's quiescent capture point. Failures remove
+staged mappings and uncharge the target. Already write-protected donor
+PTEs retain normal CoW fault behavior.
+
+---
+diff --git a/mm/Makefile b/mm/Makefile
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -146,3 +146,5 @@
+ obj-$(CONFIG_EXECMEM) += execmem.o
+ obj-$(CONFIG_TMPFS_QUOTA) += shmem_quota.o
+ obj-$(CONFIG_PT_RECLAIM) += pt_reclaim.o
++
++obj-$(CONFIG_SMOLVM_COW_IMPORT) += smolvm_cow.o
+diff --git a/mm/internal.h b/mm/internal.h
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -452,6 +452,9 @@
+ 			     struct vm_area_struct *vma,
+ 			     unsigned long addr, unsigned long end,
+ 			     struct zap_details *details);
++int smolvm_copy_cow_range(struct vm_area_struct *dst_vma,
++			  struct vm_area_struct *src_vma);
++
+ void zap_page_range_single_batched(struct mmu_gather *tlb,
+ 		struct vm_area_struct *vma, unsigned long addr,
+ 		unsigned long size, struct zap_details *details);
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -1197,6 +1197,53 @@
+ 	return 1;
+ }
+ 
++/*
++ * Strict import never reaches copy_present_page(). Pin and folio checks are
++ * made with both PTE locks held, including the normal anon-exclusive GUP
++ * handshake in folio_try_dup_anon_rmap_pte().
++ */
++static int smolvm_copy_anon_pte(struct vm_area_struct *dst_vma,
++				struct vm_area_struct *src_vma,
++				pte_t *dst_pte, pte_t *src_pte, pte_t pte,
++				unsigned long addr, int *rss)
++{
++	struct folio *folio;
++	struct page *page;
++
++	if (!pte_present(pte) || pte_protnone(pte))
++		return -EOPNOTSUPP;
++
++	if (pte_special(pte)) {
++		if (pte_write(pte) || !is_zero_pfn(pte_pfn(pte)))
++			return -EOPNOTSUPP;
++	} else {
++		page = vm_normal_page(src_vma, addr, pte);
++		if (!page || !src_vma->anon_vma)
++			return -EOPNOTSUPP;
++		folio = page_folio(page);
++		if (!folio_test_anon(folio) || folio_test_large(folio) ||
++		    folio_test_ksm(folio) || !folio_test_swapbacked(folio))
++			return -EOPNOTSUPP;
++		if (PageHWPoison(page))
++			return -EHWPOISON;
++		if (folio_maybe_dma_pinned(folio))
++			return -EBUSY;
++
++		folio_get(folio);
++		if (folio_try_dup_anon_rmap_pte(folio, page, dst_vma, src_vma)) {
++			folio_put(folio);
++			return -EBUSY;
++		}
++		rss[MM_ANONPAGES]++;
++	}
++
++	if (pte_write(pte))
++		ptep_set_wrprotect(src_vma->vm_mm, addr, src_pte);
++	pte = pte_modify(pte_wrprotect(pte), dst_vma->vm_page_prot);
++	set_pte_at(dst_vma->vm_mm, addr, dst_pte, pte_mkold(pte));
++	return 0;
++}
++
+ static inline struct folio *folio_prealloc(struct mm_struct *src_mm,
+ 		struct vm_area_struct *vma, unsigned long addr, bool need_zero)
+ {
+@@ -1222,7 +1269,7 @@
+ static int
+ copy_pte_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
+ 	       pmd_t *dst_pmd, pmd_t *src_pmd, unsigned long addr,
+-	       unsigned long end)
++	       unsigned long end, bool strict)
+ {
+ 	struct mm_struct *dst_mm = dst_vma->vm_mm;
+ 	struct mm_struct *src_mm = src_vma->vm_mm;
+@@ -1238,6 +1285,8 @@
+ 	int nr;
+ 
+ again:
++	if (strict && fatal_signal_pending(current))
++		return -EINTR;
+ 	progress = 0;
+ 	init_rss_vec(rss);
+ 
+@@ -1265,7 +1314,8 @@
+ 					   &src_ptl);
+ 	if (!src_pte) {
+ 		pte_unmap_unlock(dst_pte, dst_ptl);
+-		/* ret == 0 */
++		if (strict)
++			ret = -EOPNOTSUPP;
+ 		goto out;
+ 	}
+ 	spin_lock_nested(src_ptl, SINGLE_DEPTH_NESTING);
+@@ -1287,10 +1337,22 @@
+ 				break;
+ 		}
+ 		ptent = ptep_get(src_pte);
++		if (strict && unlikely(!pte_none(ptep_get(dst_pte)))) {
++			ret = -EEXIST;
++			break;
++		}
+ 		if (pte_none(ptent)) {
+ 			progress++;
+ 			continue;
+ 		}
++		if (strict) {
++			ret = smolvm_copy_anon_pte(dst_vma, src_vma, dst_pte,
++						  src_pte, ptent, addr, rss);
++			if (ret)
++				break;
++			progress += 8;
++			continue;
++		}
+ 		if (unlikely(!pte_present(ptent))) {
+ 			ret = copy_nonpresent_pte(dst_mm, src_mm,
+ 						  dst_pte, src_pte,
+@@ -1346,6 +1408,8 @@
+ 	pte_unmap_unlock(orig_dst_pte, dst_ptl);
+ 	cond_resched();
+ 
++	if (strict && ret)
++		goto out;
+ 	if (ret == -EIO) {
+ 		VM_WARN_ON_ONCE(!entry.val);
+ 		if (add_swap_count_continuation(entry, GFP_KERNEL) < 0) {
+@@ -1377,7 +1441,7 @@
+ static inline int
+ copy_pmd_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
+ 	       pud_t *dst_pud, pud_t *src_pud, unsigned long addr,
+-	       unsigned long end)
++	       unsigned long end, bool strict)
+ {
+ 	struct mm_struct *dst_mm = dst_vma->vm_mm;
+ 	struct mm_struct *src_mm = src_vma->vm_mm;
+@@ -1389,9 +1453,14 @@
+ 		return -ENOMEM;
+ 	src_pmd = pmd_offset(src_pud, addr);
+ 	do {
++		int err;
++
+ 		next = pmd_addr_end(addr, end);
++		if (strict && !pmd_none(*src_pmd) &&
++		    (pmd_leaf(*src_pmd) || pmd_trans_huge(*src_pmd) ||
++		     is_swap_pmd(*src_pmd) || pmd_bad(*src_pmd)))
++			return -EOPNOTSUPP;
+ 		if (is_swap_pmd(*src_pmd) || pmd_trans_huge(*src_pmd)) {
+-			int err;
+ 			VM_BUG_ON_VMA(next-addr != HPAGE_PMD_SIZE, src_vma);
+ 			err = copy_huge_pmd(dst_mm, src_mm, dst_pmd, src_pmd,
+ 					    addr, dst_vma, src_vma);
+@@ -1403,9 +1472,10 @@
+ 		}
+ 		if (pmd_none_or_clear_bad(src_pmd))
+ 			continue;
+-		if (copy_pte_range(dst_vma, src_vma, dst_pmd, src_pmd,
+-				   addr, next))
+-			return -ENOMEM;
++		err = copy_pte_range(dst_vma, src_vma, dst_pmd, src_pmd,
++				     addr, next, strict);
++		if (err)
++			return strict ? err : -ENOMEM;
+ 	} while (dst_pmd++, src_pmd++, addr = next, addr != end);
+ 	return 0;
+ }
+@@ -1413,7 +1483,7 @@
+ static inline int
+ copy_pud_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
+ 	       p4d_t *dst_p4d, p4d_t *src_p4d, unsigned long addr,
+-	       unsigned long end)
++	       unsigned long end, bool strict)
+ {
+ 	struct mm_struct *dst_mm = dst_vma->vm_mm;
+ 	pud_t *src_pud, *dst_pud;
+@@ -1424,10 +1494,13 @@
+ 		return -ENOMEM;
+ 	src_pud = pud_offset(src_p4d, addr);
+ 	do {
++		int err;
++
+ 		next = pud_addr_end(addr, end);
++		if (strict && !pud_none(*src_pud) &&
++		    (pud_leaf(*src_pud) || pud_trans_huge(*src_pud) || pud_bad(*src_pud)))
++			return -EOPNOTSUPP;
+ 		if (pud_trans_huge(*src_pud)) {
+-			int err;
+-
+ 			VM_BUG_ON_VMA(next-addr != HPAGE_PUD_SIZE, src_vma);
+ 			err = copy_huge_pud(dst_vma, src_vma, dst_pud, src_pud, addr);
+ 			if (err == -ENOMEM)
+@@ -1438,9 +1511,10 @@
+ 		}
+ 		if (pud_none_or_clear_bad(src_pud))
+ 			continue;
+-		if (copy_pmd_range(dst_vma, src_vma, dst_pud, src_pud,
+-				   addr, next))
+-			return -ENOMEM;
++		err = copy_pmd_range(dst_vma, src_vma, dst_pud, src_pud,
++				     addr, next, strict);
++		if (err)
++			return strict ? err : -ENOMEM;
+ 	} while (dst_pud++, src_pud++, addr = next, addr != end);
+ 	return 0;
+ }
+@@ -1448,7 +1522,7 @@
+ static inline int
+ copy_p4d_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
+ 	       pgd_t *dst_pgd, pgd_t *src_pgd, unsigned long addr,
+-	       unsigned long end)
++	       unsigned long end, bool strict)
+ {
+ 	struct mm_struct *dst_mm = dst_vma->vm_mm;
+ 	p4d_t *src_p4d, *dst_p4d;
+@@ -1459,12 +1533,17 @@
+ 		return -ENOMEM;
+ 	src_p4d = p4d_offset(src_pgd, addr);
+ 	do {
++		int err;
++
+ 		next = p4d_addr_end(addr, end);
++		if (strict && !p4d_none(*src_p4d) && p4d_bad(*src_p4d))
++			return -EOPNOTSUPP;
+ 		if (p4d_none_or_clear_bad(src_p4d))
+ 			continue;
+-		if (copy_pud_range(dst_vma, src_vma, dst_p4d, src_p4d,
+-				   addr, next))
+-			return -ENOMEM;
++		err = copy_pud_range(dst_vma, src_vma, dst_p4d, src_p4d,
++				     addr, next, strict);
++		if (err)
++			return strict ? err : -ENOMEM;
+ 	} while (dst_p4d++, src_p4d++, addr = next, addr != end);
+ 	return 0;
+ }
+@@ -1499,8 +1578,8 @@
+ 	return false;
+ }
+ 
+-int
+-copy_page_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
++static int copy_page_range_mode(struct vm_area_struct *dst_vma,
++				struct vm_area_struct *src_vma, bool strict)
+ {
+ 	pgd_t *src_pgd, *dst_pgd;
+ 	unsigned long addr = src_vma->vm_start;
+@@ -1512,11 +1591,14 @@
+ 	bool is_cow;
+ 	int ret;
+ 
+-	if (!vma_needs_copy(dst_vma, src_vma))
++	if (!strict && !vma_needs_copy(dst_vma, src_vma))
+ 		return 0;
+ 
+-	if (is_vm_hugetlb_page(src_vma))
++	if (is_vm_hugetlb_page(src_vma)) {
++		if (strict)
++			return -EOPNOTSUPP;
+ 		return copy_hugetlb_page_range(dst_mm, src_mm, dst_vma, src_vma);
++	}
+ 
+ 	/*
+ 	 * We need to invalidate the secondary MMU mappings only when
+@@ -1546,22 +1628,45 @@
+ 	src_pgd = pgd_offset(src_mm, addr);
+ 	do {
+ 		next = pgd_addr_end(addr, end);
++		if (strict && !pgd_none(*src_pgd) && pgd_bad(*src_pgd)) {
++			ret = -EOPNOTSUPP;
++			break;
++		}
+ 		if (pgd_none_or_clear_bad(src_pgd))
+ 			continue;
+-		if (unlikely(copy_p4d_range(dst_vma, src_vma, dst_pgd, src_pgd,
+-					    addr, next))) {
+-			ret = -ENOMEM;
++		ret = copy_p4d_range(dst_vma, src_vma, dst_pgd, src_pgd,
++				     addr, next, strict);
++		if (unlikely(ret))
+ 			break;
+-		}
+ 	} while (dst_pgd++, src_pgd++, addr = next, addr != end);
+ 
+ 	if (is_cow) {
++		/*
++		 * fork() flushes once after dup_mmap(). The live import must
++		 * flush before exposing the destination, including on error.
++		 */
++		if (strict)
++			flush_tlb_range(src_vma, src_vma->vm_start, end);
+ 		raw_write_seqcount_end(&src_mm->write_protect_seq);
+ 		mmu_notifier_invalidate_range_end(&range);
+ 	}
+ 	return ret;
+ }
+ 
++int copy_page_range(struct vm_area_struct *dst_vma,
++		    struct vm_area_struct *src_vma)
++{
++	return copy_page_range_mode(dst_vma, src_vma, false);
++}
++
++#ifdef CONFIG_SMOLVM_COW_IMPORT
++int smolvm_copy_cow_range(struct vm_area_struct *dst_vma,
++			  struct vm_area_struct *src_vma)
++{
++	return copy_page_range_mode(dst_vma, src_vma, true);
++}
++#endif
++
+ /* Whether we should zap all COWed (private) pages too */
+ static inline bool should_zap_cows(struct zap_details *details)
+ {
+diff --git a/mm/smolvm_cow.c b/mm/smolvm_cow.c
+new file mode 100644
+--- /dev/null
++++ b/mm/smolvm_cow.c
+@@ -0,0 +1,230 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/mm.h>
++#include <linux/mman.h>
++#include <linux/pagewalk.h>
++#include <linux/perf_event.h>
++#include <linux/pid.h>
++#include <linux/ptrace.h>
++#include <linux/rmap.h>
++#include <linux/sched/mm.h>
++#include <linux/sched/signal.h>
++#include <linux/sched/task.h>
++#include <linux/security.h>
++#include <linux/smolvm_cow.h>
++#include <linux/swap.h>
++#include <linux/swapops.h>
++#include <uapi/linux/pidfd.h>
++
++#include <asm/tlb.h>
++
++#include "internal.h"
++
++/* Leave no path to a writable shared mapping or a special VMA callback. */
++#define SMOLVM_COW_METADATA (VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC | \
++			    VM_ACCOUNT | VM_NOHUGEPAGE | VM_SOFTDIRTY | \
++			    VM_DONTDUMP)
++
++static int smolvm_empty_pud(pud_t *pud, unsigned long addr, unsigned long next,
++			   struct mm_walk *walk)
++{
++	return pud_leaf(*pud) || pud_bad(*pud) ? -EEXIST : 0;
++}
++
++static int smolvm_empty_pmd(pmd_t *pmd, unsigned long addr, unsigned long next,
++			   struct mm_walk *walk)
++{
++	return pmd_leaf(*pmd) || is_swap_pmd(*pmd) || pmd_bad(*pmd) ?
++		-EEXIST : 0;
++}
++
++static int smolvm_empty_pte(pte_t *pte, unsigned long addr, unsigned long next,
++			   struct mm_walk *walk)
++{
++	return pte_none(ptep_get(pte)) ? 0 : -EEXIST;
++}
++
++static const struct mm_walk_ops smolvm_empty_walk = {
++	.pud_entry = smolvm_empty_pud,
++	.pmd_entry = smolvm_empty_pmd,
++	.pte_entry = smolvm_empty_pte,
++	.walk_lock = PGWALK_WRLOCK_VERIFY,
++};
++
++static bool smolvm_anon_vma(struct vm_area_struct *vma)
++{
++	return vma_is_anonymous(vma) && !vma->vm_file;
++}
++
++/*
++ * Wait with only one mmap lock held. Both callers choose the same address
++ * order, and the second lock is only taken without blocking under the first.
++ */
++static int smolvm_lock_pair(struct mm_struct *first, struct mm_struct *second)
++{
++	int err;
++
++	for (;;) {
++		err = mmap_write_lock_killable(first);
++		if (err)
++			return err;
++		if (mmap_write_trylock(second))
++			return 0;
++		mmap_write_unlock(first);
++
++		err = mmap_write_lock_killable(second);
++		if (err)
++			return err;
++		mmap_write_unlock(second);
++		cond_resched();
++	}
++}
++
++static int smolvm_import_locked(struct mm_struct *dst_mm,
++				struct mm_struct *src_mm,
++				unsigned long addr, unsigned long end)
++{
++	struct vm_area_struct *src = vma_lookup(src_mm, addr);
++	struct vm_area_struct *dst = vma_lookup(dst_mm, addr);
++	unsigned long pages = (end - addr) >> PAGE_SHIFT;
++	vm_flags_t old_flags, new_flags, access;
++	struct mmu_gather tlb;
++	unsigned long prot;
++	bool charge;
++	int err;
++
++	if (!src || src->vm_start != addr || src->vm_end != end)
++		return -EINVAL;
++	if (!dst || dst->vm_start != addr || dst->vm_end != end)
++		return -EEXIST;
++
++	vma_start_write(src);
++	vma_start_write(dst);
++
++	old_flags = dst->vm_flags;
++	access = src->vm_flags & VM_ACCESS_FLAGS;
++	if ((old_flags & VM_ACCESS_FLAGS) || dst->anon_vma ||
++	    !list_empty(&dst->anon_vma_chain))
++		return -EEXIST;
++	if (!smolvm_anon_vma(src) ||
++	    (src->vm_flags & ~(SMOLVM_COW_METADATA | VM_READ | VM_WRITE)) ||
++	    !(access & VM_READ) || !(src->vm_flags & VM_MAYWRITE) ||
++	    (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE) &&
++	     !(src->vm_flags & VM_NOHUGEPAGE)))
++		return -EOPNOTSUPP;
++	if (!smolvm_anon_vma(dst) || (old_flags & ~SMOLVM_COW_METADATA) ||
++	    src->vm_pgoff != dst->vm_pgoff)
++		return -EOPNOTSUPP;
++
++	new_flags = old_flags | access | VM_NOHUGEPAGE;
++	if (!(old_flags & VM_MAYWRITE) || (access & ~(old_flags >> 4)))
++		return -EACCES;
++	if (!arch_validate_flags(new_flags))
++		return -EINVAL;
++	prot = PROT_READ | ((access & VM_WRITE) ? PROT_WRITE : 0);
++	err = security_file_mprotect(dst, prot, prot);
++	if (err)
++		return err;
++
++	err = walk_page_vma(dst, &smolvm_empty_walk, NULL);
++	if (err)
++		return err;
++	if ((access & VM_WRITE) && !may_expand_vm(dst_mm, new_flags, pages) &&
++	    may_expand_vm(dst_mm, old_flags, pages))
++		return -ENOMEM;
++
++	/*
++	 * Charge a full private write budget, including a read-only anchor
++	 * with MAYWRITE. A previous commit on the placeholder is retained.
++	 */
++	charge = !(old_flags & VM_ACCOUNT);
++	if (charge && security_vm_enough_memory_mm(dst_mm, pages))
++		return -ENOMEM;
++	new_flags |= VM_ACCOUNT;
++
++	err = anon_vma_fork(dst, src);
++	if (err)
++		goto uncharge;
++
++	/* Keep each installed dst PTE inaccessible until the copy commits. */
++	err = smolvm_copy_cow_range(dst, src);
++	if (err || fatal_signal_pending(current)) {
++		struct zap_details zap = { .even_cows = true, .reclaim_pt = true };
++
++		if (!err)
++			err = -EINTR;
++		zap_page_range_single(dst, addr, end - addr, &zap);
++		unlink_anon_vmas(dst);
++		goto uncharge;
++	}
++
++	/*
++	 * The source CPU TLB and secondary mappings have been synchronized.
++	 * Publish with normal mprotect machinery. Do not upgrade a shared
++	 * private PTE to writable: the next write must take the CoW fault.
++	 */
++	vm_flags_reset_once(dst, new_flags);
++	vma_set_page_prot(dst);
++	tlb_gather_mmu(&tlb, dst_mm);
++	change_protection(&tlb, dst, addr, end, 0);
++	tlb_finish_mmu(&tlb);
++	vm_stat_account(dst_mm, old_flags, -pages);
++	vm_stat_account(dst_mm, new_flags, pages);
++	perf_event_mmap(dst);
++	return 0;
++
++uncharge:
++	if (charge)
++		vm_unacct_memory(pages);
++	return err;
++}
++
++int smolvm_cow_import(int pidfd, unsigned long addr, unsigned long len)
++{
++	struct mm_struct *dst_mm = current->mm;
++	struct mm_struct *src_mm, *first, *second;
++	struct task_struct *task;
++	unsigned int pidfd_flags;
++	unsigned long end = addr + len;
++	int err;
++
++	if (!dst_mm || !len || !PAGE_ALIGNED(addr) || !PAGE_ALIGNED(len) ||
++	    end <= addr || end > TASK_SIZE || pidfd < 0)
++		return -EINVAL;
++
++	task = pidfd_get_task(pidfd, &pidfd_flags);
++	if (IS_ERR(task))
++		return PTR_ERR(task);
++	if (pidfd_flags & PIDFD_THREAD) {
++		put_task_struct(task);
++		return -EINVAL;
++	}
++
++	/* Take a reference to the authorized mm, including across exec/exit. */
++	src_mm = mm_access(task, PTRACE_MODE_ATTACH_REALCREDS);
++	put_task_struct(task);
++	if (IS_ERR(src_mm))
++		return PTR_ERR(src_mm);
++
++	err = -EINVAL;
++	if (src_mm == dst_mm)
++		goto put_mm;
++
++	if ((unsigned long)src_mm < (unsigned long)dst_mm) {
++		first = src_mm;
++		second = dst_mm;
++	} else {
++		first = dst_mm;
++		second = src_mm;
++	}
++
++	err = smolvm_lock_pair(first, second);
++	if (!err) {
++		err = smolvm_import_locked(dst_mm, src_mm, addr, end);
++		mmap_write_unlock(second);
++		mmap_write_unlock(first);
++	}
++
++put_mm:
++	mmput(src_mm);
++	return err;
++}
