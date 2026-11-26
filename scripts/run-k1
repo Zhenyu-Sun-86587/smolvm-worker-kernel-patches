@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Boot the candidate directly under software emulation with only a serial console and initramfs.
+set -euo pipefail
+if [[ $# != 3 ]]; then echo "Usage: $0 bzImage static-selftest serial.log" >&2; exit 2; fi
+kernel=$(realpath -e "$1")
+harness=$(realpath -e "$2")
+log=$(realpath -m "$3")
+busybox=$(realpath -e "${BUSYBOX:-/bin/busybox}")
+qemu=${QEMU:-qemu-system-x86_64}
+mkdir -p "$(dirname "$log")"
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+root="$stage/root"
+mkdir -p "$root"/{bin,dev,proc,sys,tmp}
+install -m 0755 "$busybox" "$root/bin/busybox"
+ln -s busybox "$root/bin/sh"
+install -m 0755 "$harness" "$root/bin/cow-selftest"
+cat >"$root/init" <<'INIT'
+#!/bin/sh
+PATH=/bin
+export PATH
+bb=/bin/busybox
+$bb mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+$bb mount -t proc proc /proc && $bb mount -t sysfs sysfs /sys && $bb mount -t tmpfs tmpfs /tmp || exit 1
+if [ -d /sys/kernel/debug ]; then $bb mount -t debugfs debugfs /sys/kernel/debug || exit 1; fi
+$bb uname -r
+/bin/cow-selftest
+status=$?
+echo "SMOLVM_COW_K1_RESULT=$status"
+$bb poweroff -f
+INIT
+chmod +x "$root/init"
+(cd "$root" && find . -print0 | LC_ALL=C sort -z | cpio --quiet --null -o -H newc --owner=0:0) | gzip -n > "$stage/initramfs.cpio.gz"
+extra=()
+if [[ -n ${QEMU_BIOS:-} ]]; then extra+=(-bios "$QEMU_BIOS"); fi
+if [[ -n ${QEMU_DATA:-} ]]; then extra+=(-L "$QEMU_DATA"); fi
+timeout -k 5 "${BOOT_TIMEOUT:-180}" "$qemu" -machine pc,accel=tcg -cpu max -smp 2 -m 384 \
+    -nodefaults -display none -serial stdio -monitor none -no-reboot -nic none "${extra[@]}" \
+    -kernel "$kernel" -initrd "$stage/initramfs.cpio.gz" \
+    -append 'console=ttyS0,115200 panic=-1 oops=panic panic_on_warn=1 nokaslr' > "$log" 2>&1 || {
+        tail -n 40 "$log" >&2; exit 1;
+    }
+tr -d '\r' < "$log" | grep -x 'SMOLVM_COW_K1_RESULT=0' || { tail -n 40 "$log" >&2; exit 1; }

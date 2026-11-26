@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Prepare a fresh kernel tree from the exact release archive and the checked-in patch series.
+set -euo pipefail
+if [[ $# != 2 ]]; then echo "Usage: $0 linux-6.18.65.tar.xz new-source-directory" >&2; exit 2; fi
+repo=$(cd "$(dirname "$0")/.." && pwd)
+archive=$(realpath -e "$1")
+destination=$(realpath -m "$2")
+if [[ -e "$destination" || -L "$destination" ]]; then echo "Destination already exists: $destination" >&2; exit 1; fi
+digest=c92606f956f09dc50b5a0e2af9e86763fce27ada1647de97f8d1ac8cfc95801d
+actual=$(sha256sum < "$archive")
+[[ ${actual%% *} == "$digest" ]] || { echo 'Unexpected Linux archive SHA-256' >&2; exit 1; }
+mkdir -p "$(dirname "$destination")"
+stage=$(mktemp -d "$(dirname "$destination")/.prepare-linux.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+tar --no-same-owner -xf "$archive" -C "$stage"
+src="$stage/linux-6.18.65"
+for patch in 0001-smolvm-cow-uapi.patch 0002-smolvm-cow-mm.patch; do
+    (cd "$src" && git -c apply.whitespace=error apply --no-index "$repo/patches/$patch")
+done
+cmp "$repo/uapi/linux/smolvm_cow.h" "$src/include/uapi/linux/smolvm_cow.h"
+mv -T -- "$src" "$destination"
