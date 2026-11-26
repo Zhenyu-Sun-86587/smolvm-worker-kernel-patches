@@ -25,6 +25,7 @@
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -47,6 +48,8 @@
 #define KSFT_SKIP 4
 #define MAX_FAULT_POINTS 16U
 #define PAGEOUT_ATTEMPTS 32U
+#define SHARED_RECLAIM_ATTEMPTS 4U
+#define PAGEMAP_SWAP_SLOT_MASK ((UINT64_C(1) << 55) - 1)
 #define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
 
 #ifndef MADV_COLLAPSE
@@ -1045,16 +1048,21 @@ static int inspect_smaps(uintptr_t address, size_t length, const char *first,
 	return error;
 }
 
+static int read_pagemap_entry(int pagemap, uintptr_t address, uint64_t *entry)
+{
+	off_t offset = address / PAGE_BYTES * sizeof(*entry);
+	ssize_t size = pread(pagemap, entry, sizeof(*entry), offset);
+
+	return size == (ssize_t)sizeof(*entry) ? 0 : size < 0 ? errno : EIO;
+}
+
 static int read_page_state(int pagemap, uintptr_t address, unsigned int *state)
 {
-	uint64_t entry;
-	off_t offset = address / PAGE_BYTES * sizeof(entry);
-	ssize_t size = pread(pagemap, &entry, sizeof(entry), offset);
+	uint64_t entry = 0;
+	int error = read_pagemap_entry(pagemap, address, &entry);
 
-	if (size != (ssize_t)sizeof(entry))
-		return size < 0 ? errno : EIO;
 	*state = entry >> 62;
-	return 0;
+	return error;
 }
 
 static int pageout_local(uintptr_t base, size_t length, uintptr_t address, int pagemap)
@@ -1655,21 +1663,190 @@ static int peer_main(int socket)
 	return 0;
 }
 
+static int finish_peers(struct peer peers[2], int error)
+{
+	bool graceful = error == 0 || error == -KSFT_SKIP;
+	int cleanup_a = dispose(&peers[0], graceful);
+	int cleanup_b = dispose(&peers[1], graceful);
+
+	return cleanup_a ?: cleanup_b ?: error;
+}
+
 static void run_case(const char *name, int (*test)(struct peer[2]), bool allow, const char *skip)
 {
 	struct peer peers[2] = {
 		{ .pid = -1, .socket = -1, .pidfd = -1 },
 		{ .pid = -1, .socket = -1, .pidfd = -1 },
 	};
-	int cleanup_a, cleanup_b, error = setup(peers, allow);
+	int error = setup(peers, allow);
 
 	if (!error)
 		error = test(peers);
-	cleanup_a = dispose(&peers[0], error == 0 || error == -KSFT_SKIP);
-	cleanup_b = dispose(&peers[1], error == 0 || error == -KSFT_SKIP);
-	if (cleanup_a || cleanup_b)
-		error = cleanup_a ?: cleanup_b;
+	error = finish_peers(peers, error);
 	result(name, error == -KSFT_SKIP ? 0 : error, error == -KSFT_SKIP ? skip : NULL);
+}
+
+static int write_cgroup(int group, const char *file, const char *value)
+{
+	int fd = openat(group, file, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+	size_t length = strlen(value);
+	ssize_t written;
+	int error;
+
+	if (fd < 0)
+		return errno;
+	written = write(fd, value, length);
+	error = written == (ssize_t)length ? 0 : written < 0 ? errno : EIO;
+	close(fd);
+	return error;
+}
+
+static int read_swap_current(int group, uint64_t *usage)
+{
+	int fd = openat(group, "memory.swap.current", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	FILE *file;
+	int error = 0;
+
+	if (fd < 0)
+		return errno;
+	file = fdopen(fd, "r");
+	if (!file) {
+		error = errno;
+		close(fd);
+		return error;
+	}
+	if (fscanf(file, "%" SCNu64, usage) != 1)
+		error = EIO;
+	fclose(file);
+	return error;
+}
+
+static int join_reclaim_group(int group, const struct peer *peer)
+{
+	char pid[24];
+
+	snprintf(pid, sizeof(pid), "%ld\n", (long)peer->pid);
+	return write_cgroup(group, "cgroup.procs", pid);
+}
+
+static int read_peer_pagemap(const struct peer *peer, unsigned int page, uint64_t *entry)
+{
+	char path[64];
+	int fd, error;
+
+	snprintf(path, sizeof(path), "/proc/%ld/pagemap", (long)peer->pid);
+	fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return errno;
+	error = read_pagemap_entry(fd, ranges[0] + page * PAGE_BYTES, entry);
+	close(fd);
+	return error;
+}
+
+static int swap_out_shared_page(int group, struct peer peers[2], unsigned int page)
+{
+	uint64_t prior = 0, usage = 0, donor = 0, target = 0;
+	unsigned int attempt;
+	int error = read_swap_current(group, &prior);
+
+	if (error)
+		return error;
+	for (attempt = 1; attempt <= SHARED_RECLAIM_ATTEMPTS; ++attempt) {
+		int reclaim = write_cgroup(group, "memory.reclaim", "16K swappiness=max\n");
+
+		/* A partial reclaim reports EAGAIN even when it evicts the test page. */
+		if (reclaim && reclaim != EAGAIN)
+			return reclaim;
+		error = read_peer_pagemap(&peers[0], page, &donor) ?:
+			read_peer_pagemap(&peers[1], page, &target) ?:
+			read_swap_current(group, &usage);
+		if (error)
+			return error;
+		printf("# C06 memory.reclaim attempt=%u errno=%d page=%u donor present=%d swapped=%d"
+		       " target present=%d swapped=%d memory.swap.current=%" PRIu64 " prior=%" PRIu64 "\n",
+		       attempt, reclaim, page, (int)(donor >> 63), (int)((donor >> 62) & 1),
+		       (int)(target >> 63), (int)((target >> 62) & 1), usage, prior);
+		if (donor >> 62 != PAGE_SWAPPED || target >> 62 != PAGE_SWAPPED ||
+		    usage < prior || usage - prior < PAGE_BYTES)
+			continue;
+		donor &= PAGEMAP_SWAP_SLOT_MASK;
+		target &= PAGEMAP_SWAP_SLOT_MASK;
+		printf("# C06 reclaim donor swap slot=%#" PRIx64 " target swap slot=%#" PRIx64 "\n", donor, target);
+		return donor && donor == target ? 0 : EPROTO;
+	}
+	return ENODATA;
+}
+
+static int shared_reclaim(int group, struct peer peers[2])
+{
+	const unsigned int page = 2;
+	int error = join_reclaim_group(group, &peers[0]) ?: join_reclaim_group(group, &peers[1]) ?:
+		    source_and_destination(peers) ?: import_from(&peers[1], &peers[0], IMPORT, 0, 0) ?:
+		    check_initial_sharing(peers);
+
+	if (error)
+		return error == -KSFT_SKIP ? ENOENT : error;
+	return check_page_state(&peers[0], page, PAGE_PRESENT) ?:
+	       check_page_state(&peers[1], page, PAGE_PRESENT) ?:
+	       swap_out_shared_page(group, peers, page) ?:
+	       isolation_on_page(peers, page) ?:
+	       check_page_state(&peers[0], page, PAGE_PRESENT) ?:
+	       check_page_state(&peers[1], page, PAGE_PRESENT) ?:
+	       dispose(&peers[0], true) ?: read_byte(&peers[1], 0, page, 0xb1);
+}
+
+static int run_shared_reclaim(void)
+{
+	struct peer peers[2] = {
+		{ .pid = -1, .socket = -1, .pidfd = -1 },
+		{ .pid = -1, .socket = -1, .pidfd = -1 },
+	};
+	const char *path = getenv("SMOLVM_COW_TEST_CGROUP");
+	struct statfs fs;
+	char name[48];
+	int parent, group, error;
+
+	if (!path || *path != '/') {
+		puts("# C06 shared reclaim requires a delegated guest cgroup in SMOLVM_COW_TEST_CGROUP");
+		return ENOENT;
+	}
+	parent = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+	if (parent < 0)
+		return errno;
+	if (fstatfs(parent, &fs)) {
+		error = errno;
+		goto close_parent;
+	}
+	if (fs.f_type != CGROUP2_SUPER_MAGIC) {
+		error = EINVAL;
+		goto close_parent;
+	}
+	snprintf(name, sizeof(name), "cow-shared-reclaim-%ld", (long)getpid());
+	if (mkdirat(parent, name, 0700)) {
+		error = errno;
+		goto close_parent;
+	}
+	group = openat(parent, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+	if (group < 0) {
+		error = errno;
+		goto remove_group;
+	}
+	printf("# C06 shared reclaim leaf=%s/%s memory.max=64MiB memory.swap.max=16MiB\n", path, name);
+	error = write_cgroup(group, "memory.max", "67108864\n") ?:
+		write_cgroup(group, "memory.swap.max", "16777216\n") ?:
+		setup(peers, true) ?: shared_reclaim(group, peers);
+	error = finish_peers(peers, error);
+	close(group);
+remove_group:
+	if (unlinkat(parent, name, AT_REMOVEDIR)) {
+		int cleanup = errno;
+
+		fprintf(stderr, "# C06 could not remove reclaim leaf %s: %s\n", name, strerror(cleanup));
+		error = error ?: cleanup;
+	}
+close_parent:
+	close(parent);
+	return error;
 }
 
 int main(int argc, char **argv)
@@ -1744,6 +1921,7 @@ int main(int argc, char **argv)
 		run_case("C06 extended NUMA migration preserves a shared folio and later write isolation", migration_after_import, true, NULL);
 		run_case("C06 extended PTE-mapped mTHP is rejected and the placeholder accepts base pages",
 			 mthp_rejection, true, NULL);
+		result("C06 extended shared reclaim preserves a CoW folio after swap and refault", run_shared_reclaim(), NULL);
 	} else {
 		result("C06 swap, migration and reclaim", 0, "no forced swap/migration environment supplied");
 	}
