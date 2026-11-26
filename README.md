@@ -57,4 +57,6 @@ The November 26 K1 candidate passed all required tests on two independent QEMU T
 
 The extended candidate passed 23 memory cases on each of two TCG boots and 5 Guest-writer cases on each of two nested AMD KVM boots. The KVM traces record the source writable SPTE before import, its invalidation during import and its restoration on a private Guest write. Read-only anchor isolation, swapped-page rejection, shared-page reclaim and completed NUMA migration have runtime evidence. [Standalone memory and KVM acceptance record](evidence/standalone-2026-11-26/README.md)
 
+With the read-only anchor exit case added, all six KVM tests passed on each of two nested AMD KVM boots. Both Guests first accessed the imported page after the anchor exited, then wrote independently. The surviving Guest kept reading and writing after the first writer exited. [Read-only anchor exit acceptance record](evidence/anchor-exit-2026-11-26/README.md)
+
 VMM held capture, full CPU, device and disk restore, anchor lifecycle, performance and Worker rollback have separate acceptance criteria.
