@@ -1,6 +1,6 @@
 # smolvm Worker kernel CoW import
 
-This independent patch repository targets the x86-64 Linux Worker. It carries the first-stage kernel primitive from the November 26 smolvm plan. The standard kernel and existing Native runtime remain usable independently.
+This independent patch repository targets the x86-64 Linux Worker. It carries the first-stage kernel primitive from the November 26 smolvm plan. The patch series, static userspace harness and boot scripts can be used together without a platform checkout.
 
 ## Kernel source
 
@@ -20,9 +20,17 @@ repo=/path/to/linux-patches
 "$repo/scripts/build-kernel" "$PWD/linux" "$PWD/objects"
 ```
 
-The compact configuration in `configs/k1-x86_64.config` is for the serial-console selftest kernel. The build defaults to two jobs. The image is `objects/arch/x86/boot/bzImage`; the resolved configuration is `objects/.config`. Shared development machines use their existing heavy-build lock for kernel compilation and boot experiments.
+The compact configuration in `configs/k1-x86_64.config` is for the serial-console selftest kernel. The build defaults to two jobs. The build writes the image to `objects/arch/x86/boot/bzImage` and the resolved configuration to `objects/.config`. Shared development machines use their existing heavy-build lock for kernel compilation and boot experiments.
 
-`scripts/run-k1` takes the image, static selftest executable and serial-log path. It boots QEMU in software emulation with two virtual CPUs and a private initramfs. It terminates after the guest reports its test status and powers down. Use `QEMU`, `QEMU_BIOS`, `QEMU_DATA` and `BUSYBOX` to select tools outside the usual system locations.
+Build the userspace harness against the native syscall table in the prepared tree. Boot the candidate and package the exact build using the following commands.
+
+```sh
+make -C "$repo/tests" BUILD_DIR="$PWD/tools" SYSCALL_SOURCE="$PWD/linux/arch/x86/entry/syscalls/syscall_64.tbl"
+"$repo/scripts/run-k1" objects/arch/x86/boot/bzImage tools/smolvm-cow-k1 k1-serial.log
+"$repo/scripts/package-k1" linux objects smolvm-kernel-k1.tar.gz
+```
+
+The kernel bundle contains its resolved configuration, ABI record, UAPI header, both downstream patches, upstream base identifier, and individual SHA-256 hashes. The test runner takes the image, static selftest executable and serial-log path. It boots QEMU in software emulation with two virtual CPUs and a private initramfs. It terminates after the guest reports its test status and powers down. Use `QEMU`, `QEMU_BIOS`, `QEMU_DATA` and `BUSYBOX` to select tools outside the usual system locations.
 
 ## Verification boundary
 

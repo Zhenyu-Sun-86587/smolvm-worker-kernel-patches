@@ -33,6 +33,7 @@ if [ -e /sys/kernel/debug/fail_page_alloc/min-order ]; then
     echo 0 >/sys/kernel/debug/fail_page_alloc/min-order || exit 1
 fi
 $bb uname -r
+if [ -r /sys/kernel/smolvm_cow/abi ]; then $bb cat /sys/kernel/smolvm_cow/abi; fi
 /bin/cow-selftest
 status=$?
 echo "SMOLVM_COW_K1_RESULT=$status"

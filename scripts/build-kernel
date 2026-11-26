@@ -4,13 +4,14 @@ if [[ $# != 2 ]]; then echo "Usage: $0 prepared-kernel-tree build-directory" >&2
 repo=$(cd "$(dirname "$0")/.." && pwd)
 src=$(realpath -e "$1")
 out=$(realpath -m "$2")
+(cd "$repo" && sha256sum --quiet -c "$src/.smolvm-k1-patches")
 cmp "$repo/uapi/linux/smolvm_cow.h" "$src/include/uapi/linux/smolvm_cow.h"
 mkdir -p "$out"
 export ARCH=x86_64 KBUILD_BUILD_USER=smolvm KBUILD_BUILD_HOST=kernel-cow
 export KBUILD_BUILD_TIMESTAMP='2026-11-23 00:00:00 +0000' KBUILD_BUILD_VERSION=1
 args=(-C "$src" O="$out" LOCALVERSION=-smolvm-cow-k1)
 make "${args[@]}" KCONFIG_ALLCONFIG="$repo/configs/k1-x86_64.config" allnoconfig
-for key in 64BIT SMP BINFMT_ELF BLK_DEV_INITRD RD_GZIP DEVTMPFS PROC_FS SYSFS SERIAL_8250_CONSOLE UNIX SMOLVM_COW_IMPORT; do
+for key in 64BIT SMP BINFMT_ELF BLK_DEV_INITRD RD_GZIP DEVTMPFS PROC_FS SYSFS SERIAL_8250_CONSOLE UNIX SMOLVM_COW_IMPORT IO_URING TRANSPARENT_HUGEPAGE PROC_PAGE_MONITOR PROVE_LOCKING DEBUG_VM FAILSLAB FAIL_PAGE_ALLOC; do
     grep -qx "CONFIG_${key}=y" "$out/.config" || { echo "Missing required CONFIG_$key" >&2; exit 1; }
 done
 make -j"${JOBS:-2}" "${args[@]}" bzImage
