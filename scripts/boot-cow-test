@@ -69,7 +69,14 @@ setup_mm() {
         return 1
     fi
     echo "$((256 * 1024 * 1024))" >/sys/block/zram0/disksize &&
-        $bb mkswap /dev/zram0 && $bb swapon /dev/zram0 && $bb cat /proc/swaps
+        $bb mkswap /dev/zram0 && $bb swapon /dev/zram0 && $bb cat /proc/swaps || return 1
+    if ! { $bb mount -t cgroup2 cgroup2 /sys/fs/cgroup &&
+        echo +memory >/sys/fs/cgroup/cgroup.subtree_control &&
+        $bb mkdir "$1" && echo +memory >"$1/cgroup.subtree_control"; }; then
+        echo "MM shared reclaim requires a delegated guest memory cgroup at $1"
+        return 1
+    fi
+    echo "SMOLVM_COW_MM_CGROUP=$1"
 }
 
 marker=SMOLVM_COW_EXTENDED
@@ -79,9 +86,10 @@ case "$mode" in
         /bin/cow-selftest
         ;;
     mm)
-        setup_mm
+        test_cgroup=/sys/fs/cgroup/smolvm-k1-mm
+        setup_mm "$test_cgroup"
         echo "SMOLVM_COW_MM_SETUP=$?"
-        /bin/cow-selftest --extended-mm
+        SMOLVM_COW_TEST_CGROUP="$test_cgroup" /bin/cow-selftest --extended-mm
         ;;
     kvm) /bin/cow-kvm ;;
 esac

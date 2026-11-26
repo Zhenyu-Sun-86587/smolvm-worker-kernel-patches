@@ -15,7 +15,7 @@ case "$profile" in
         trap 'rm -f -- "$combined"' EXIT
         cat "$config" "$repo/configs/extended-x86_64.config" >"$combined"
         config="$combined"
-        required+=(NUMA X86_64_ACPI_NUMA MIGRATION ADVISE_SYSCALLS SWAP ZRAM ZRAM_DEF_COMP_LZ4 VM_EVENT_COUNTERS KVM_X86 KVM_INTEL KVM_AMD KVM_GUEST)
+        required+=(NUMA X86_64_ACPI_NUMA MIGRATION ADVISE_SYSCALLS SWAP CGROUPS MEMCG ZRAM ZRAM_DEF_COMP_LZ4 VM_EVENT_COUNTERS KVM_X86 KVM_INTEL KVM_AMD KVM_GUEST)
         ;;
     *) echo "Unknown kernel profile: $profile" >&2; exit 2 ;;
 esac
