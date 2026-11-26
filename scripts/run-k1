@@ -24,6 +24,14 @@ $bb mount -t devtmpfs devtmpfs /dev
 exec </dev/console >/dev/console 2>&1
 $bb mount -t proc proc /proc && $bb mount -t sysfs sysfs /sys && $bb mount -t tmpfs tmpfs /tmp || exit 1
 if [ -d /sys/kernel/debug ]; then $bb mount -t debugfs debugfs /sys/kernel/debug || exit 1; fi
+# Leave global fault probabilities at zero. The selftest arms its own task's fail-nth counter.
+for subsystem in failslab fail_page_alloc; do
+    filter=/sys/kernel/debug/$subsystem/ignore-gfp-wait
+    if [ -e "$filter" ]; then echo N >"$filter" || exit 1; fi
+done
+if [ -e /sys/kernel/debug/fail_page_alloc/min-order ]; then
+    echo 0 >/sys/kernel/debug/fail_page_alloc/min-order || exit 1
+fi
 $bb uname -r
 /bin/cow-selftest
 status=$?
