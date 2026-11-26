@@ -14,6 +14,29 @@ staged mappings and uncharge the target. Already write-protected donor
 PTEs retain normal CoW fault behavior.
 
 ---
+diff --git a/include/linux/mmap_lock.h b/include/linux/mmap_lock.h
+--- a/include/linux/mmap_lock.h
++++ b/include/linux/mmap_lock.h
+@@ -340,6 +340,19 @@
+ 	__mmap_lock_trace_acquire_returned(mm, true, true);
+ }
+ 
++static inline int __must_check
++mmap_write_lock_killable_nested(struct mm_struct *mm, int subclass)
++{
++	int ret;
++
++	__mmap_lock_trace_start_locking(mm, true);
++	ret = down_write_killable_nested(&mm->mmap_lock, subclass);
++	if (!ret)
++		mm_lock_seqcount_begin(mm);
++	__mmap_lock_trace_acquire_returned(mm, true, ret == 0);
++	return ret;
++}
++
+ static inline int __must_check mmap_write_lock_killable(struct mm_struct *mm)
+ {
+ 	int ret;
 diff --git a/mm/Makefile b/mm/Makefile
 --- a/mm/Makefile
 +++ b/mm/Makefile
@@ -343,7 +366,7 @@ diff --git a/mm/smolvm_cow.c b/mm/smolvm_cow.c
 new file mode 100644
 --- /dev/null
 +++ b/mm/smolvm_cow.c
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,222 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#include <linux/mm.h>
 +#include <linux/mman.h>
@@ -401,28 +424,19 @@ new file mode 100644
 +	return vma_is_anonymous(vma) && !vma->vm_file;
 +}
 +
-+/*
-+ * Wait with only one mmap lock held. Both callers choose the same address
-+ * order, and the second lock is only taken without blocking under the first.
-+ */
++/* The caller sorts the two address spaces before taking either lock. */
 +static int smolvm_lock_pair(struct mm_struct *first, struct mm_struct *second)
 +{
 +	int err;
 +
-+	for (;;) {
-+		err = mmap_write_lock_killable(first);
-+		if (err)
-+			return err;
-+		if (mmap_write_trylock(second))
-+			return 0;
-+		mmap_write_unlock(first);
++	err = mmap_write_lock_killable(first);
++	if (err)
++		return err;
 +
-+		err = mmap_write_lock_killable(second);
-+		if (err)
-+			return err;
-+		mmap_write_unlock(second);
-+		cond_resched();
-+	}
++	err = mmap_write_lock_killable_nested(second, SINGLE_DEPTH_NESTING);
++	if (err)
++		mmap_write_unlock(first);
++	return err;
 +}
 +
 +static int smolvm_import_locked(struct mm_struct *dst_mm,
@@ -461,7 +475,8 @@ new file mode 100644
 +	    src->vm_pgoff != dst->vm_pgoff)
 +		return -EOPNOTSUPP;
 +
-+	new_flags = old_flags | access | VM_NOHUGEPAGE;
++	new_flags = old_flags | access | VM_NOHUGEPAGE |
++		    (src->vm_flags & VM_DONTDUMP);
 +	if (!(old_flags & VM_MAYWRITE) || (access & ~(old_flags >> 4)))
 +		return -EACCES;
 +	if (!arch_validate_flags(new_flags))
