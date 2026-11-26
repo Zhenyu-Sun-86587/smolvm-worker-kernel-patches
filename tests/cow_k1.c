@@ -1,0 +1,906 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <linux/capability.h>
+#include <limits.h>
+#include <linux/io_uring.h>
+#include <linux/magic.h>
+#include <linux/smolvm_cow.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/statfs.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define ABI_PATH "/sys/kernel/smolvm_cow/abi"
+#define PAGE_BYTES 4096UL
+#define NORMAL_BYTES (4 * PAGE_BYTES)
+#define HUGE_BYTES (2UL << 20)
+#define WAIT_MS 5000
+#define KSFT_SKIP 4
+
+#ifndef MADV_COLLAPSE
+#define MADV_COLLAPSE 25
+#endif
+
+static const uintptr_t ranges[] = { UINT64_C(0x4000000000), UINT64_C(0x4000400000) };
+static const unsigned char source_bytes[] = { 0x29, 0x54, 0x83, 0xd1 };
+
+_Static_assert(sizeof(struct smolvm_cow_import_args_v1) == 56, "IMPORT layout changed");
+_Static_assert(sizeof(struct smolvm_cow_query_v1) == 48, "QUERY layout changed");
+
+static long cow_nr;
+static const char *self;
+static unsigned int result_no;
+static unsigned int failed;
+
+enum command {
+	ALLOW_SIBLING = 1,
+	UNDUMPABLE,
+	DROP_CREDENTIALS,
+	PREPARE_SOURCE,
+	PREPARE_PLACEHOLDER,
+	PREPARE_SHARED,
+	PREPARE_ZERO,
+	PREPARE_THP,
+	READ_BYTE,
+	WRITE_BYTE,
+	IMPORT,
+	IMPORT_REVERSE,
+	IMPORT_SHORT,
+	IMPORT_FLAGS,
+	IMPORT_BAD_POINTER,
+	CHECK_EMPTY,
+	PIN_OWN_PAGE,
+	UNPIN_OWN_PAGE,
+	CHECK_SHARING,
+	UNMAP,
+	EXIT,
+};
+
+struct request {
+	enum command cmd;
+	unsigned int range;
+	unsigned int page;
+	int value;
+	bool large;
+};
+
+struct reply {
+	int error;
+	unsigned int value;
+};
+
+struct peer {
+	pid_t pid;
+	int socket;
+	int pidfd;
+};
+
+static bool discover(void)
+{
+	static const char prefix[] = "abi_id=" SMOLVM_COW_ABI_ID "\nsyscall_nr=";
+	static const char suffix[] = "\nlayout_sha256=" COW_UAPI_SHA "\n";
+	struct statfs fs;
+	char marker[256], *end, *number;
+	ssize_t size;
+	int fd;
+	bool ok = false;
+
+	fd = open(ABI_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return false;
+	if (fstatfs(fd, &fs) || fs.f_type != SYSFS_MAGIC)
+		goto done;
+	size = read(fd, marker, sizeof(marker) - 1);
+	if (size <= 0 || size == (ssize_t)(sizeof(marker) - 1))
+		goto done;
+	marker[size] = '\0';
+	if (strncmp(marker, prefix, sizeof(prefix) - 1))
+		goto done;
+	number = marker + sizeof(prefix) - 1;
+	if (*number < '1' || *number > '9')
+		goto done;
+	errno = 0;
+	cow_nr = strtol(number, &end, 10);
+	ok = !errno && cow_nr > 0 && cow_nr <= INT_MAX && !strcmp(end, suffix);
+done:
+	close(fd);
+	return ok;
+}
+
+static void result(const char *name, int error, const char *skip)
+{
+	printf("%s %u - %s", error ? "not ok" : "ok", ++result_no, name);
+	if (skip)
+		printf(" # SKIP %s", skip);
+	else if (error)
+		printf(" # %s", strerror(error));
+	putchar('\n');
+	failed += error != 0;
+}
+
+static int send_request(int socket, struct request request, int descriptor)
+{
+	struct iovec iov = { &request, sizeof(request) };
+	union {
+		struct cmsghdr align;
+		char data[CMSG_SPACE(sizeof(int))];
+	} control = { 0 };
+	struct msghdr message = { .msg_iov = &iov, .msg_iovlen = 1 };
+
+	if (descriptor >= 0) {
+		struct cmsghdr *header;
+
+		message.msg_control = control.data;
+		message.msg_controllen = sizeof(control.data);
+		header = CMSG_FIRSTHDR(&message);
+		header->cmsg_level = SOL_SOCKET;
+		header->cmsg_type = SCM_RIGHTS;
+		header->cmsg_len = CMSG_LEN(sizeof(descriptor));
+		memcpy(CMSG_DATA(header), &descriptor, sizeof(descriptor));
+	}
+	if (sendmsg(socket, &message, MSG_NOSIGNAL) != sizeof(request))
+		return errno ? errno : EPROTO;
+	return 0;
+}
+
+static int receive_request(int socket, struct request *request, int *descriptor)
+{
+	struct iovec iov = { request, sizeof(*request) };
+	union {
+		struct cmsghdr align;
+		char data[CMSG_SPACE(sizeof(int))];
+	} control = { 0 };
+	struct msghdr message = {
+		.msg_iov = &iov, .msg_iovlen = 1,
+		.msg_control = control.data, .msg_controllen = sizeof(control.data),
+	};
+	struct cmsghdr *header;
+	ssize_t n = recvmsg(socket, &message, MSG_CMSG_CLOEXEC);
+
+	*descriptor = -1;
+	if (n == 0)
+		return EPIPE;
+	if (n != sizeof(*request) || message.msg_flags & (MSG_TRUNC | MSG_CTRUNC))
+		return EPROTO;
+	header = CMSG_FIRSTHDR(&message);
+	if (header) {
+		if (header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
+		    header->cmsg_len != CMSG_LEN(sizeof(*descriptor)))
+			return EPROTO;
+		memcpy(descriptor, CMSG_DATA(header), sizeof(*descriptor));
+	}
+	return 0;
+}
+
+static int wait_reply(struct peer *peer, struct reply *reply)
+{
+	struct pollfd poller = { .fd = peer->socket, .events = POLLIN };
+	int ready = poll(&poller, 1, WAIT_MS);
+
+	if (ready <= 0)
+		return ready == 0 ? ETIMEDOUT : errno;
+	if (recv(peer->socket, reply, sizeof(*reply), MSG_DONTWAIT) != sizeof(*reply))
+		return EPROTO;
+	return 0;
+}
+
+static int wait_child(struct peer *peer)
+{
+	int status;
+	unsigned int attempt;
+
+	if (peer->pid < 1)
+		return 0;
+	for (attempt = 0; attempt < WAIT_MS / 10; ++attempt) {
+		pid_t done = waitpid(peer->pid, &status, WNOHANG);
+
+		if (done == peer->pid) {
+			peer->pid = -1;
+			return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : ECHILD;
+		}
+		if (done < 0 && errno != EINTR)
+			return errno;
+		usleep(10000);
+	}
+	return ETIMEDOUT;
+}
+
+static int spawn(struct peer *peer)
+{
+	int pair[2];
+	char fd_arg[16];
+
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair))
+		return errno;
+	peer->pid = fork();
+	if (peer->pid < 0) {
+		int error = errno;
+
+		close(pair[0]);
+		close(pair[1]);
+		return error;
+	}
+	if (!peer->pid) {
+		close(pair[0]);
+		if (fcntl(pair[1], F_SETFD, 0))
+			_exit(126);
+		snprintf(fd_arg, sizeof(fd_arg), "%d", pair[1]);
+		execlp(self, self, "--internal-peer", fd_arg, (char *)NULL);
+		_exit(127);
+	}
+	close(pair[1]);
+	peer->socket = pair[0];
+#ifdef SYS_pidfd_open
+	peer->pidfd = (int)syscall(SYS_pidfd_open, peer->pid, 0U);
+	if (peer->pidfd < 0)
+		return errno;
+#else
+	return ENOSYS;
+#endif
+	struct reply online;
+
+	return wait_reply(peer, &online) ?: online.error;
+}
+
+static int dispose(struct peer *peer, bool graceful)
+{
+	int error = 0;
+
+	if (peer->pid >= 1 && peer->socket >= 0 && graceful) {
+		error = send_request(peer->socket, (struct request){ .cmd = EXIT }, -1);
+		if (!error)
+			error = wait_child(peer);
+	}
+	if (peer->socket >= 0) {
+		close(peer->socket);
+		peer->socket = -1;
+	}
+	if (peer->pid >= 1) {
+		kill(peer->pid, SIGKILL);
+		if (wait_child(peer) == ETIMEDOUT) {
+			fprintf(stderr, "# Child %ld is still in the kernel after SIGKILL\n", (long)peer->pid);
+			error = ETIMEDOUT;
+		}
+	}
+	if (peer->pidfd >= 0) {
+		close(peer->pidfd);
+		peer->pidfd = -1;
+	}
+	return error;
+}
+
+static int call(struct peer *peer, struct request request, int fd, struct reply *reply)
+{
+	int error = send_request(peer->socket, request, fd);
+
+	return error ?: wait_reply(peer, reply);
+}
+
+static int expect(struct peer *peer, struct request request, int fd, int expected,
+		  const char *where)
+{
+	struct reply reply;
+	int error = call(peer, request, fd, &reply);
+
+	if (error)
+		return error;
+	if (reply.error == expected)
+		return 0;
+	fprintf(stderr, "# %s returned %d, expected %d\n", where, reply.error, expected);
+	return EPROTO;
+}
+
+static int action(struct peer *peer, enum command cmd, unsigned int range, int value)
+{
+	return expect(peer, (struct request){ .cmd = cmd, .range = range, .large = value != 0 },
+		      -1, 0, "prepare/read/write");
+}
+
+static int import_from(struct peer *to, struct peer *from, enum command cmd,
+		       unsigned int range, int expected)
+{
+	return expect(to, (struct request){ .cmd = cmd, .range = range },
+		      from->pidfd, expected, "IMPORT");
+}
+
+static int read_byte(struct peer *peer, unsigned int range, unsigned int page,
+		     unsigned char expected)
+{
+	struct reply reply;
+	int error = call(peer, (struct request){ .cmd = READ_BYTE, .range = range, .page = page },
+			 -1, &reply);
+
+	if (error || reply.error)
+		return error ?: reply.error;
+	if (reply.value == expected)
+		return 0;
+	fprintf(stderr, "# Page %u read 0x%02x, expected 0x%02x\n", page, reply.value, expected);
+	return EPROTO;
+}
+
+static int write_byte(struct peer *peer, unsigned int range, unsigned int page, unsigned char value)
+{
+	return expect(peer, (struct request){ .cmd = WRITE_BYTE, .range = range, .page = page,
+					    .value = value },
+		      -1, 0, "write");
+}
+
+static int source_and_destination(struct peer peers[2])
+{
+	return action(&peers[0], PREPARE_SOURCE, 0, 0) ?:
+	       action(&peers[1], PREPARE_PLACEHOLDER, 0, 0);
+}
+
+static int allow_sibling(struct peer *peer, pid_t pid)
+{
+	struct reply reply;
+	int error = call(peer, (struct request){ .cmd = ALLOW_SIBLING, .value = pid }, -1, &reply);
+
+	/* PR_SET_PTRACER is absent with CONFIG_SECURITY_YAMA=n. */
+	return error ?: (reply.error == EINVAL ? 0 : reply.error);
+}
+
+static int setup(struct peer peers[2], bool allow)
+{
+	int error = spawn(&peers[0]) ?: spawn(&peers[1]);
+
+	if (!error && allow)
+		error = allow_sibling(&peers[0], peers[1].pid) ?:
+			allow_sibling(&peers[1], peers[0].pid);
+	return error;
+}
+
+static int check_initial_sharing(struct peer *peer)
+{
+	struct reply reply;
+	int error = call(peer, (struct request){ .cmd = CHECK_SHARING }, -1, &reply);
+
+	if (error)
+		return error;
+	if (reply.error == ENOENT || reply.error == ENODATA) {
+		result("C01 initial source/target share data pages", 0, "proc smaps unavailable");
+		return 0;
+	}
+	result("C01 initial source/target share data pages",
+	       reply.error ?: (reply.value >= NORMAL_BYTES / 1024 ? 0 : EPROTO), NULL);
+	return 0;
+}
+
+static int isolation(struct peer peers[2])
+{
+	int error = source_and_destination(peers) ?: import_from(&peers[1], &peers[0], IMPORT, 0, 0);
+
+	if (!error)
+		error = check_initial_sharing(&peers[1]);
+	else
+		result("C01 initial source/target share data pages", 0, "IMPORT did not complete");
+	return error ?: read_byte(&peers[1], 0, 0, source_bytes[0]) ?:
+	       read_byte(&peers[1], 0, 1, source_bytes[1]) ?:
+	       write_byte(&peers[0], 0, 0, 0x41) ?: read_byte(&peers[1], 0, 0, source_bytes[0]) ?:
+	       write_byte(&peers[1], 0, 1, 0x42) ?: read_byte(&peers[0], 0, 1, source_bytes[1]) ?:
+	       write_byte(&peers[1], 0, 0, 0x43) ?: read_byte(&peers[0], 0, 0, 0x41) ?:
+	       write_byte(&peers[0], 0, 1, 0x44) ?: read_byte(&peers[1], 0, 1, 0x42);
+}
+
+static int cold_after_exit(struct peer peers[2])
+{
+	int error = source_and_destination(peers) ?: import_from(&peers[1], &peers[0], IMPORT, 0, 0);
+
+	if (error)
+		return error;
+	error = action(&peers[0], UNMAP, 0, 0) ?:
+		send_request(peers[0].socket, (struct request){ .cmd = EXIT }, -1) ?:
+		wait_child(&peers[0]);
+	return error ?: read_byte(&peers[1], 0, 3, source_bytes[3]) ?:
+	       write_byte(&peers[1], 0, 3, 0xa7) ?: read_byte(&peers[1], 0, 3, 0xa7) ?:
+	       action(&peers[1], PREPARE_PLACEHOLDER, 1, 0) ?:
+	       import_from(&peers[1], &peers[0], IMPORT, 1, ESRCH) ?:
+	       action(&peers[1], CHECK_EMPTY, 1, 0);
+}
+
+static int address_checks(struct peer peers[2])
+{
+	return action(&peers[0], PREPARE_SOURCE, 0, 0) ?:
+	       action(&peers[1], PREPARE_SOURCE, 0, 0) ?:
+	       write_byte(&peers[1], 0, 0, 0x51) ?:
+	       import_from(&peers[1], &peers[0], IMPORT, 0, EEXIST) ?:
+	       read_byte(&peers[1], 0, 0, 0x51) ?:
+	       read_byte(&peers[0], 0, 0, source_bytes[0]) ?:
+	       action(&peers[1], PREPARE_PLACEHOLDER, 0, 0) ?:
+	       import_from(&peers[1], &peers[1], IMPORT, 0, EINVAL) ?:
+	       import_from(&peers[1], &peers[0], IMPORT_SHORT, 0, EINVAL) ?:
+	       import_from(&peers[1], &peers[0], IMPORT_FLAGS, 0, EINVAL) ?:
+	       import_from(&peers[1], &peers[0], IMPORT_BAD_POINTER, 0, EFAULT) ?:
+	       action(&peers[1], CHECK_EMPTY, 0, 0) ?:
+	       import_from(&peers[1], &peers[0], IMPORT, 0, 0) ?:
+	       read_byte(&peers[1], 0, 0, source_bytes[0]);
+}
+
+static int permission_check(struct peer peers[2])
+{
+	return source_and_destination(peers) ?: action(&peers[0], UNDUMPABLE, 0, 0) ?:
+	       action(&peers[1], DROP_CREDENTIALS, 0, 0) ?:
+	       import_from(&peers[1], &peers[0], IMPORT, 0, EACCES) ?:
+	       action(&peers[1], CHECK_EMPTY, 0, 0) ?:
+	       read_byte(&peers[0], 0, 0, source_bytes[0]);
+}
+
+static int reciprocal(struct peer peers[2])
+{
+	const uint64_t release = 2;
+	struct reply replies[2];
+	unsigned int side;
+	int gate, error;
+
+	gate = eventfd(0, EFD_SEMAPHORE | EFD_CLOEXEC);
+	if (gate < 0)
+		return errno;
+	error = action(&peers[0], PREPARE_SOURCE, 0, 0) ?:
+		action(&peers[1], PREPARE_SOURCE, 1, 0) ?:
+		action(&peers[0], PREPARE_PLACEHOLDER, 1, 0) ?:
+		action(&peers[1], PREPARE_PLACEHOLDER, 0, 0);
+	for (side = 0; !error && side < 2; ++side) {
+		struct peer *to = &peers[side];
+		struct peer *from = &peers[1 - side];
+
+		error = send_request(to->socket, (struct request){ .cmd = ALLOW_SIBLING,
+				     .value = from->pid }, from->pidfd) ?:
+			wait_reply(to, &replies[side]) ?: replies[side].error;
+		if (!error)
+			error = call(to, (struct request){ .cmd = IMPORT_REVERSE, .range = 1 - side },
+				     gate, &replies[side]) ?: replies[side].error;
+	}
+	if (!error && write(gate, &release, sizeof(release)) != sizeof(release))
+		error = errno ?: EIO;
+	close(gate);
+	for (side = 0; !error && side < 2; ++side)
+		error = wait_reply(&peers[side], &replies[side]) ?: replies[side].error ?:
+			read_byte(&peers[side], 1 - side, 2, source_bytes[2]);
+	return error;
+}
+
+static int pin_failure(struct peer peers[2])
+{
+	struct reply reply;
+	int error = source_and_destination(peers);
+
+	if (!error)
+		error = call(&peers[0], (struct request){ .cmd = PIN_OWN_PAGE, .page = 3 }, -1, &reply);
+	if (error)
+		return error;
+	if (reply.error == ENOSYS || reply.error == EOPNOTSUPP || reply.error == EPERM ||
+	    reply.error == EACCES || reply.error == ENOMEM || reply.error == EAGAIN) {
+		fprintf(stderr, "# io_uring buffer pin unavailable: %s\n", strerror(reply.error));
+		return -KSFT_SKIP;
+	}
+	return reply.error ?: import_from(&peers[1], &peers[0], IMPORT, 0, EBUSY) ?:
+	       action(&peers[1], CHECK_EMPTY, 0, 0) ?:
+	       read_byte(&peers[0], 0, 0, source_bytes[0]) ?:
+	       read_byte(&peers[0], 0, 3, source_bytes[3]) ?:
+	       action(&peers[0], UNPIN_OWN_PAGE, 0, 0) ?:
+	       import_from(&peers[1], &peers[0], IMPORT, 0, 0) ?:
+	       read_byte(&peers[1], 0, 3, source_bytes[3]);
+}
+
+static int shared_mapping(struct peer peers[2])
+{
+	return action(&peers[0], PREPARE_SHARED, 0, 0) ?:
+	       action(&peers[1], PREPARE_PLACEHOLDER, 0, 0) ?:
+	       import_from(&peers[1], &peers[0], IMPORT, 0, EOPNOTSUPP) ?:
+	       action(&peers[1], CHECK_EMPTY, 0, 0) ?:
+	       read_byte(&peers[0], 0, 2, source_bytes[2]);
+}
+
+static int thp_rejection(struct peer peers[2])
+{
+	struct reply reply;
+	int error = call(&peers[0], (struct request){ .cmd = PREPARE_THP }, -1, &reply);
+
+	if (error)
+		return error;
+	if (reply.error == EINVAL || reply.error == EOPNOTSUPP || reply.error == ENOSYS ||
+	    reply.error == EAGAIN || reply.error == ENOMEM)
+		return -KSFT_SKIP;
+	if (reply.error)
+		return reply.error;
+	return action(&peers[1], PREPARE_PLACEHOLDER, 0, 1) ?:
+	       expect(&peers[1], (struct request){ .cmd = IMPORT, .large = true },
+		      peers[0].pidfd, EOPNOTSUPP, "IMPORT of hugepage") ?:
+	       action(&peers[1], CHECK_EMPTY, 0, 1) ?:
+	       read_byte(&peers[0], 0, 2, source_bytes[2]);
+}
+
+static int zero_and_hole(struct peer peers[2])
+{
+	return action(&peers[0], PREPARE_ZERO, 0, 0) ?:
+	       action(&peers[1], PREPARE_PLACEHOLDER, 0, 0) ?:
+	       import_from(&peers[1], &peers[0], IMPORT, 0, 0) ?:
+	       read_byte(&peers[1], 0, 0, source_bytes[0]) ?:
+	       read_byte(&peers[1], 0, 2, 0) ?: read_byte(&peers[1], 0, 3, 0) ?:
+	       write_byte(&peers[1], 0, 2, 0xb1) ?: read_byte(&peers[0], 0, 2, 0) ?:
+	       write_byte(&peers[0], 0, 3, 0xb2) ?: read_byte(&peers[1], 0, 3, 0);
+}
+
+static int lineage(struct peer peers[2])
+{
+	int error = action(&peers[0], PREPARE_SOURCE, 0, 0);
+	unsigned int round;
+
+	for (round = 0; !error && round < 8; ++round) {
+		struct peer *from = &peers[round % 2];
+		struct peer *to = &peers[(round + 1) % 2];
+		unsigned char latest = round == 0 ? source_bytes[0] : 0x61 + round - 1;
+
+		error = action(to, PREPARE_PLACEHOLDER, 0, 0) ?:
+			import_from(to, from, IMPORT, 0, 0) ?:
+			read_byte(to, 0, 0, latest) ?:
+			write_byte(to, 0, 0, 0x61 + round) ?:
+			read_byte(from, 0, 0, latest);
+	}
+	return error;
+}
+
+static int inspect_sharing(uintptr_t address, unsigned int *amount)
+{
+	FILE *maps = fopen("/proc/self/smaps", "re");
+	char line[320];
+	bool in_range = false;
+	int error = ENODATA;
+
+	if (!maps)
+		return errno;
+	while (fgets(line, sizeof(line), maps)) {
+		unsigned long start, stop;
+
+		if (sscanf(line, "%lx-%lx", &start, &stop) == 2)
+			in_range = start == address && stop == address + NORMAL_BYTES;
+		else if (in_range && sscanf(line, "Shared_Dirty: %u kB", amount) == 1) {
+			error = 0;
+			break;
+		}
+	}
+	fclose(maps);
+	return error;
+}
+
+static int register_own_pin(uintptr_t address)
+{
+#if defined(SYS_io_uring_setup) && defined(SYS_io_uring_register)
+	struct io_uring_params params = { 0 };
+	struct iovec segment = { .iov_base = (void *)address, .iov_len = PAGE_BYTES };
+	int ring = (int)syscall(SYS_io_uring_setup, 2U, &params);
+
+	if (ring < 0)
+		return -errno;
+	if (syscall(SYS_io_uring_register, ring, IORING_REGISTER_BUFFERS, &segment, 1U) < 0) {
+		int error = errno;
+
+		close(ring);
+		return -error;
+	}
+	return ring;
+#else
+	(void)address;
+	return -ENOSYS;
+#endif
+}
+
+static int prep_mapping(uintptr_t address, size_t length, enum command cmd)
+{
+	const bool placeholder = cmd == PREPARE_PLACEHOLDER;
+	const int protection = placeholder ? PROT_NONE : PROT_READ | PROT_WRITE;
+	const int flags = MAP_ANONYMOUS | MAP_FIXED_NOREPLACE |
+			  (cmd == PREPARE_SHARED ? MAP_SHARED : MAP_PRIVATE);
+	volatile unsigned char *map = mmap((void *)address, length, protection, flags, -1, 0);
+	unsigned int page;
+
+	if (map == MAP_FAILED)
+		return errno;
+	if ((uintptr_t)map != address) {
+		munmap((void *)map, length);
+		return EADDRNOTAVAIL;
+	}
+	if (placeholder)
+		return 0;
+	int hint = cmd == PREPARE_THP ? MADV_HUGEPAGE : MADV_NOHUGEPAGE;
+	int error;
+
+	if (madvise((void *)map, length, hint) && (cmd == PREPARE_THP || errno != EINVAL))
+		goto unmap;
+	for (page = 0; page < (cmd == PREPARE_ZERO ? 1 : length / PAGE_BYTES); ++page)
+		map[page * PAGE_BYTES] = source_bytes[page % sizeof(source_bytes)];
+	if (cmd == PREPARE_ZERO)
+		(void)map[2 * PAGE_BYTES];
+	if (cmd == PREPARE_THP && madvise((void *)map, length, MADV_COLLAPSE))
+		goto unmap;
+	return 0;
+unmap:
+	error = errno;
+	munmap((void *)map, length);
+	return error;
+}
+
+static int drop_credentials(void)
+{
+	struct __user_cap_header_struct header = { .version = _LINUX_CAPABILITY_VERSION_3 };
+	struct __user_cap_data_struct caps[_LINUX_CAPABILITY_U32S_3] = { 0 };
+
+	/* Only this requester loses credentials. The source is our own sibling. */
+	if (geteuid() == 0) {
+		if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) ||
+		    setresuid(65534, 65534, 65534))
+			return errno;
+	}
+	return syscall(SYS_capset, &header, caps) < 0 ? errno : 0;
+}
+
+static int do_import(struct request request, int source_fd)
+{
+	size_t length = request.large ? HUGE_BYTES : NORMAL_BYTES;
+	struct smolvm_cow_import_args_v1 args = {
+		.src_pidfd = source_fd,
+		.addr = ranges[request.range],
+		.len = request.cmd == IMPORT_SHORT ? length - PAGE_BYTES : length,
+		.flags = request.cmd == IMPORT_FLAGS ? 1U : 0U,
+	};
+	void *argument = request.cmd == IMPORT_BAD_POINTER ? NULL : &args;
+
+	long status = syscall(cow_nr, SMOLVM_COW_OP_IMPORT, argument, sizeof(args));
+
+	return status < 0 ? errno : status == 0 ? 0 : EPROTO;
+}
+
+static int check_empty(uintptr_t address, size_t length)
+{
+	volatile const unsigned char *map = (void *)address;
+	FILE *maps = fopen("/proc/self/maps", "re");
+	char line[320], protections[5];
+	size_t i;
+	int error = ENODATA;
+
+	if (!maps)
+		return errno;
+	while (fgets(line, sizeof(line), maps)) {
+		unsigned long start, end;
+
+		if (sscanf(line, "%lx-%lx %4s", &start, &end, protections) != 3 || start != address)
+			continue;
+		error = end == address + length && !strcmp(protections, "---p") ? 0 : EPROTO;
+		break;
+	}
+	fclose(maps);
+	if (error)
+		return error;
+	if (mprotect((void *)address, length, PROT_READ))
+		return errno;
+	for (i = 0; i < length; ++i)
+		if (map[i] != 0)
+			return EPROTO;
+	if (munmap((void *)address, length))
+		return errno;
+	return prep_mapping(address, length, PREPARE_PLACEHOLDER);
+}
+
+static int peer_main(int socket)
+{
+	struct ucred owner;
+	socklen_t owner_len = sizeof(owner);
+	size_t mapped[2] = { 0, 0 };
+	int pin = -1, sibling = -1;
+	struct reply online = { 0 };
+
+	if (getsockopt(socket, SOL_SOCKET, SO_PEERCRED, &owner, &owner_len) ||
+	    owner.pid != getppid() || !discover())
+		return 1;
+	if (send(socket, &online, sizeof(online), MSG_NOSIGNAL) != sizeof(online))
+		return 1;
+	for (;;) {
+		struct request request;
+		struct reply reply = { 0 };
+		int fd, error = receive_request(socket, &request, &fd);
+		size_t length;
+		uintptr_t address;
+		volatile unsigned char *page;
+
+		if (error == EPIPE)
+			break;
+		if (error || request.range >= 2 || request.page >= NORMAL_BYTES / PAGE_BYTES)
+			return 1;
+		if (request.cmd == EXIT)
+			break;
+		address = ranges[request.range];
+		length = request.large || request.cmd == PREPARE_THP ? HUGE_BYTES : NORMAL_BYTES;
+		page = (void *)(address + request.page * PAGE_BYTES);
+		switch (request.cmd) {
+		case ALLOW_SIBLING:
+			if (fd >= 0) {
+				if (sibling >= 0)
+					close(sibling);
+				sibling = fd;
+				fd = -1;
+			}
+			if (prctl(PR_SET_PTRACER, (unsigned long)request.value, 0UL, 0UL, 0UL))
+				reply.error = errno;
+			if (reply.error == EINVAL)
+				reply.error = 0;
+			break;
+		case UNDUMPABLE:
+			if (prctl(PR_SET_DUMPABLE, 0UL, 0UL, 0UL, 0UL))
+				reply.error = errno;
+			break;
+		case DROP_CREDENTIALS:
+			reply.error = drop_credentials();
+			break;
+		case PREPARE_SOURCE:
+		case PREPARE_PLACEHOLDER:
+		case PREPARE_SHARED:
+		case PREPARE_ZERO:
+		case PREPARE_THP:
+			if (mapped[request.range] && munmap((void *)address, mapped[request.range])) {
+				reply.error = errno;
+				break;
+			}
+			reply.error = prep_mapping(address, length, request.cmd);
+			mapped[request.range] = reply.error ? 0 : length;
+			break;
+		case READ_BYTE:
+			reply.value = *page;
+			break;
+		case WRITE_BYTE:
+			*page = (unsigned char)request.value;
+			break;
+		case IMPORT:
+		case IMPORT_SHORT:
+		case IMPORT_FLAGS:
+		case IMPORT_BAD_POINTER:
+			reply.error = do_import(request, fd);
+			break;
+		case IMPORT_REVERSE: {
+			uint64_t start;
+
+			if (fd < 0 || sibling < 0 ||
+			    send(socket, &reply, sizeof(reply), MSG_NOSIGNAL) != sizeof(reply) ||
+			    read(fd, &start, sizeof(start)) != sizeof(start))
+				return 1;
+			reply.error = do_import(request, sibling);
+			break;
+		}
+		case CHECK_EMPTY:
+			reply.error = check_empty(address, length);
+			break;
+		case PIN_OWN_PAGE:
+			pin = register_own_pin((uintptr_t)page);
+			if (pin < 0)
+				reply.error = -pin;
+			break;
+		case UNPIN_OWN_PAGE:
+#if defined(SYS_io_uring_register)
+			if (pin < 0)
+				reply.error = EBADF;
+			else if (syscall(SYS_io_uring_register, pin, IORING_UNREGISTER_BUFFERS, NULL, 0U) < 0)
+				reply.error = errno;
+			else {
+				close(pin);
+				pin = -1;
+			}
+#else
+			reply.error = ENOSYS;
+#endif
+			break;
+		case CHECK_SHARING:
+			reply.error = inspect_sharing(address, &reply.value);
+			break;
+		case UNMAP:
+			if (munmap((void *)address, mapped[request.range]))
+				reply.error = errno;
+			else
+				mapped[request.range] = 0;
+			break;
+		default:
+			return 1;
+		}
+		if (fd >= 0)
+			close(fd);
+		if (send(socket, &reply, sizeof(reply), MSG_NOSIGNAL) != sizeof(reply))
+			return 1;
+	}
+	if (pin >= 0)
+		close(pin);
+	if (sibling >= 0)
+		close(sibling);
+	return 0;
+}
+
+static void run_case(const char *name, int (*test)(struct peer[2]), bool allow, const char *skip)
+{
+	struct peer peers[2] = {
+		{ .pid = -1, .socket = -1, .pidfd = -1 },
+		{ .pid = -1, .socket = -1, .pidfd = -1 },
+	};
+	int cleanup_a, cleanup_b, error = setup(peers, allow);
+
+	if (!error)
+		error = test(peers);
+	cleanup_a = dispose(&peers[0], error == 0 || error == -KSFT_SKIP);
+	cleanup_b = dispose(&peers[1], error == 0 || error == -KSFT_SKIP);
+	if (cleanup_a || cleanup_b)
+		error = cleanup_a ?: cleanup_b;
+	result(name, error == -KSFT_SKIP ? 0 : error, error == -KSFT_SKIP ? skip : NULL);
+}
+
+int main(int argc, char **argv)
+{
+	struct smolvm_cow_query_v1 query = { 0 };
+	unsigned int i;
+	long status;
+
+	if (argc == 3 && !strcmp(argv[1], "--internal-peer")) {
+		char *end;
+		long fd = strtol(argv[2], &end, 10);
+
+		return *end || fd < 0 || fd > INT_MAX ? 1 : peer_main((int)fd);
+	}
+	if (argc != 1) {
+		fprintf(stderr, "Usage: %s\n", argv[0]);
+		return 2;
+	}
+	if (!discover()) {
+		printf("TAP version 13\n1..0 # SKIP No matching smolvm CoW ABI at %s\n", ABI_PATH);
+		return KSFT_SKIP;
+	}
+	self = argv[0];
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	puts("TAP version 13");
+	status = syscall(cow_nr, SMOLVM_COW_OP_QUERY, &query, sizeof(query));
+	if (status || query.abi_version != SMOLVM_COW_ABI_VERSION ||
+	    !(query.features & SMOLVM_COW_FEAT_STRICT_NO_COPY) ||
+	    !(query.features & SMOLVM_COW_FEAT_ANON_4K) ||
+	    query.import_size != sizeof(struct smolvm_cow_import_args_v1) ||
+	    query.page_size != PAGE_BYTES || sysconf(_SC_PAGESIZE) != PAGE_BYTES) {
+		result("K1 QUERY matches the discovered strict 4 KiB ABI", status < 0 ? errno : EPROTO, NULL);
+		puts("1..1");
+		return 1;
+	}
+	for (i = 0; i < sizeof(query.reserved) / sizeof(query.reserved[0]); ++i)
+		if (query.reserved[i])
+			break;
+	if (i != sizeof(query.reserved) / sizeof(query.reserved[0])) {
+		result("K1 QUERY reserved output is zero", EPROTO, NULL);
+		puts("1..1");
+		return 1;
+	}
+	result("K1 QUERY matches the discovered strict 4 KiB ABI", 0, NULL);
+	run_case("C01 independent exec peers copy on write in both directions", isolation, true, NULL);
+	run_case("C02 cold page survives source exit and its pidfd cannot be reused", cold_after_exit, true, NULL);
+	run_case("C03 occupied target, same mm and invalid input are rejected without change", address_checks, true, NULL);
+	run_case("C03 non-dumpable sibling is denied by ptrace credentials", permission_check, false, NULL);
+	run_case("C03 concurrent reverse imports complete on separate ranges", reciprocal, true, NULL);
+	run_case("C04 pinned source is refused and destination remains empty", pin_failure, true,
+		 "own io_uring buffer registration unavailable");
+	result("C04 allocator and signal interruption", 0, "no per-task fault injection configured");
+	run_case("C06 shared mapping is rejected without data in the destination", shared_mapping, true, NULL);
+	run_case("C06 real THP mapping is rejected without data in the destination", thp_rejection, true,
+		 "could not establish a THP mapping in this kernel");
+	run_case("C06 shared zero page and unpopulated hole preserve independent writes", zero_and_hole, true, NULL);
+	run_case("C06 repeated imports preserve isolation across anonymous lineage", lineage, true, NULL);
+	result("C06 swap, migration and reclaim", 0, "no forced swap/migration environment supplied");
+	printf("1..%u\n", result_no);
+	return failed ? 1 : 0;
+}
