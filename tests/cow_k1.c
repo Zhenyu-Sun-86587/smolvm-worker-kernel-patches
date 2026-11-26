@@ -19,18 +19,24 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <sys/user.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define ABI_PATH "/sys/kernel/smolvm_cow/abi"
 #define PAGE_BYTES 4096UL
 #define NORMAL_BYTES (4 * PAGE_BYTES)
 #define HUGE_BYTES (2UL << 20)
+#define SIGNAL_BYTES (64UL << 20)
+#define SIGNAL_ATTEMPTS 4U
+#define PTE_MIN_GROWTH_KIB 24UL
 #define WAIT_MS 5000
 #define KSFT_SKIP 4
 #define MAX_FAULT_POINTS 16U
@@ -76,12 +82,18 @@ enum command {
 	EXIT,
 };
 
+enum range_profile {
+	NORMAL_RANGE,
+	THP_RANGE,
+	SIGNAL_RANGE,
+};
+
 struct request {
 	enum command cmd;
 	unsigned int range;
 	unsigned int page;
 	int value;
-	bool large;
+	enum range_profile profile;
 };
 
 struct reply {
@@ -215,6 +227,11 @@ static int wait_child(struct peer *peer)
 		pid_t done = waitpid(peer->pid, &status, WNOHANG);
 
 		if (done == peer->pid) {
+			if (WIFSTOPPED(status)) {
+				if (ptrace(PTRACE_CONT, peer->pid, NULL, NULL) < 0 && errno != ESRCH)
+					return errno;
+				continue;
+			}
 			peer->pid = -1;
 			return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : ECHILD;
 		}
@@ -310,9 +327,9 @@ static int expect(struct peer *peer, struct request request, int fd, int expecte
 	return EPROTO;
 }
 
-static int action(struct peer *peer, enum command cmd, unsigned int range, int value)
+static int action(struct peer *peer, enum command cmd, unsigned int range, enum range_profile profile)
 {
-	return expect(peer, (struct request){ .cmd = cmd, .range = range, .large = value != 0 },
+	return expect(peer, (struct request){ .cmd = cmd, .range = range, .profile = profile },
 		      -1, 0, "prepare/read/write");
 }
 
@@ -537,6 +554,182 @@ static int allocation_failure(struct peer peers[2])
 	return error ?: -KSFT_SKIP;
 }
 
+static int read_vmpte(int fd, unsigned long *kib)
+{
+	char buffer[4096], *line;
+	ssize_t length = pread(fd, buffer, sizeof(buffer) - 1, 0);
+
+	if (length < 1)
+		return length < 0 ? errno : ENODATA;
+	buffer[length] = '\0';
+	line = strstr(buffer, "\nVmPTE:");
+	return line && sscanf(line + 1, "VmPTE: %lu kB", kib) == 1 ? 0 : ENODATA;
+}
+
+static unsigned long elapsed_ms(const struct timespec *from, const struct timespec *to)
+{
+	return (unsigned long)((to->tv_sec - from->tv_sec) * 1000 +
+			       (to->tv_nsec - from->tv_nsec) / 1000000);
+}
+
+static int trace_interrupted_exit(struct peer *peer, bool *proof)
+{
+	struct user_regs_struct regs;
+	unsigned int attempt;
+
+	*proof = false;
+	for (attempt = 0; attempt < WAIT_MS / 10; ++attempt) {
+		int status;
+		pid_t done = waitpid(peer->pid, &status, WNOHANG | __WALL);
+
+		if (done == peer->pid) {
+			if (WIFSTOPPED(status)) {
+				/*
+				 * At the exit stop the untouched x86_64 registers
+				 * distinguish cancellation of IMPORT from a kill
+				 * after userspace has resumed or IMPORT succeeded.
+				 */
+				if ((status >> 16) == PTRACE_EVENT_EXIT &&
+				    ptrace(PTRACE_GETREGS, peer->pid, NULL, &regs) == 0)
+					*proof = regs.orig_rax == (unsigned long long)cow_nr &&
+						 (long long)regs.rax == -EINTR;
+				if (ptrace(PTRACE_CONT, peer->pid, NULL, NULL) < 0 && errno != ESRCH)
+					return errno;
+			} else {
+				peer->pid = -1;
+				return WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL ? 0 : ECHILD;
+			}
+		} else if (done < 0 && errno != EINTR) {
+			return errno;
+		}
+		usleep(10000);
+	}
+	return ETIMEDOUT;
+}
+
+/* An already finished IMPORT never qualifies, even if a later SIGKILL reaps it. */
+static int try_interrupt(struct peer *target, struct peer *source, bool *killed, bool *proof)
+{
+	struct request start = { .cmd = IMPORT_REVERSE, .profile = SIGNAL_RANGE };
+	struct timespec begin, now;
+	struct reply reply;
+	const uint64_t token = 1;
+	unsigned long baseline, current;
+	char status_path[64];
+	int error, status_fd, gate;
+
+	*killed = false;
+	*proof = false;
+	snprintf(status_path, sizeof(status_path), "/proc/%ld/status", (long)target->pid);
+	status_fd = open(status_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (status_fd < 0)
+		return errno;
+	gate = eventfd(0, EFD_SEMAPHORE | EFD_CLOEXEC);
+	if (gate < 0) {
+		error = errno;
+		goto close_status;
+	}
+	error = action(target, PREPARE_PLACEHOLDER, 0, SIGNAL_RANGE) ?:
+		expect(target, (struct request){ .cmd = ALLOW_SIBLING, .value = source->pid },
+		       source->pidfd, 0, "authorize signal-case peer") ?:
+		call(target, start, gate, &reply) ?: reply.error ?:
+		read_vmpte(status_fd, &baseline);
+	if (error)
+		goto close_gate;
+	if (write(gate, &token, sizeof(token)) != sizeof(token) ||
+	    clock_gettime(CLOCK_MONOTONIC, &begin)) {
+		error = errno ?: EIO;
+		goto close_gate;
+	}
+
+	do {
+		struct pollfd ready = { .fd = target->socket, .events = POLLIN };
+		int events = poll(&ready, 1, 0);
+
+		if (events < 0) {
+			error = errno;
+			break;
+		}
+		if (events) {
+			error = wait_reply(target, &reply) ?: reply.error;
+			break;
+		}
+		error = read_vmpte(status_fd, &current);
+		if (error)
+			break;
+		/* This extent has no other operation that can install its PTEs. */
+		if (current >= baseline + PTE_MIN_GROWTH_KIB) {
+#ifdef SYS_pidfd_send_signal
+			if (syscall(SYS_pidfd_send_signal, target->pidfd, SIGKILL, NULL, 0U) < 0)
+				error = errno;
+			else {
+				*killed = true;
+				error = trace_interrupted_exit(target, proof);
+				if (!error && *proof)
+					printf("# interrupted IMPORT after VmPTE grew by %lu kB\n", current - baseline);
+			}
+#else
+			error = EOPNOTSUPP;
+#endif
+			break;
+		}
+		if (clock_gettime(CLOCK_MONOTONIC, &now)) {
+			error = errno;
+			break;
+		}
+		if (elapsed_ms(&begin, &now) >= WAIT_MS) {
+			error = ETIMEDOUT;
+			break;
+		}
+	} while (true);
+close_gate:
+	close(gate);
+close_status:
+	close(status_fd);
+	return error;
+}
+
+static int signal_during_import(struct peer peers[2])
+{
+	struct peer *source = &peers[0], *target = &peers[1];
+	bool attached = false, proof = false;
+	unsigned int attempt;
+	int error = action(source, PREPARE_SOURCE, 0, SIGNAL_RANGE);
+
+	for (attempt = 0; !error && attempt < SIGNAL_ATTEMPTS; ++attempt) {
+		bool killed;
+
+		if (!attached) {
+			if (ptrace(PTRACE_SEIZE, target->pid, NULL,
+				   (void *)(uintptr_t)PTRACE_O_TRACEEXIT) < 0)
+				return errno == EPERM || errno == EINVAL ? -KSFT_SKIP : errno;
+			attached = true;
+		}
+		error = try_interrupt(target, source, &killed, &proof);
+		if (error)
+			break;
+		if (killed) {
+			error = dispose(target, false) ?: spawn(target) ?: allow_sibling(source, target->pid);
+			attached = false;
+		}
+		if (proof)
+			break;
+	}
+	if (error == ENODATA || error == EOPNOTSUPP)
+		return -KSFT_SKIP;
+	if (error || !proof)
+		return error ?: -KSFT_SKIP;
+
+	return read_byte(source, 0, 0, source_bytes[0]) ?:
+	       read_byte(source, 0, 3, source_bytes[3]) ?:
+	       write_byte(source, 0, 0, 0xb3) ?:
+	       action(target, PREPARE_PLACEHOLDER, 0, SIGNAL_RANGE) ?:
+	       expect(target, (struct request){ .cmd = IMPORT, .profile = SIGNAL_RANGE },
+		      source->pidfd, 0, "IMPORT into fresh destination") ?:
+	       read_byte(target, 0, 0, 0xb3) ?: read_byte(target, 0, 3, source_bytes[3]) ?:
+	       write_byte(target, 0, 1, 0xb4) ?: read_byte(source, 0, 1, source_bytes[1]);
+}
+
 static int shared_mapping(struct peer peers[2])
 {
 	return action(&peers[0], PREPARE_SHARED, 0, 0) ?:
@@ -559,7 +752,7 @@ static int thp_rejection(struct peer peers[2])
 	if (reply.error)
 		return reply.error;
 	return action(&peers[1], PREPARE_PLACEHOLDER, 0, 1) ?:
-	       expect(&peers[1], (struct request){ .cmd = IMPORT, .large = true },
+	       expect(&peers[1], (struct request){ .cmd = IMPORT, .profile = THP_RANGE },
 		      peers[0].pidfd, EOPNOTSUPP, "IMPORT of hugepage") ?:
 	       action(&peers[1], CHECK_EMPTY, 0, 1) ?:
 	       read_byte(&peers[0], 0, 2, source_bytes[2]);
@@ -689,9 +882,23 @@ static int drop_credentials(void)
 	return syscall(SYS_capset, &header, caps) < 0 ? errno : 0;
 }
 
+static size_t request_bytes(enum range_profile profile)
+{
+	switch (profile) {
+	case THP_RANGE:
+		return HUGE_BYTES;
+	case SIGNAL_RANGE:
+		return SIGNAL_BYTES;
+	case NORMAL_RANGE:
+		return NORMAL_BYTES;
+	default:
+		return 0;
+	}
+}
+
 static int do_import(struct request request, int source_fd)
 {
-	size_t length = request.large ? HUGE_BYTES : NORMAL_BYTES;
+	size_t length = request_bytes(request.profile);
 	struct smolvm_cow_import_args_v1 args = {
 		.src_pidfd = source_fd,
 		.addr = ranges[request.range],
@@ -816,7 +1023,9 @@ static int peer_main(int socket)
 		if (request.cmd == EXIT)
 			break;
 		address = ranges[request.range];
-		length = request.large || request.cmd == PREPARE_THP ? HUGE_BYTES : NORMAL_BYTES;
+		length = request_bytes(request.cmd == PREPARE_THP ? THP_RANGE : request.profile);
+		if (!length)
+			return 1;
 		page = (void *)(address + request.page * PAGE_BYTES);
 		switch (request.cmd) {
 		case ALLOW_SIBLING:
@@ -992,7 +1201,8 @@ int main(int argc, char **argv)
 		 "own io_uring buffer registration unavailable");
 	run_case("C04 scoped allocation failure leaves an empty, reusable destination", allocation_failure, true,
 		 "no qualifying IMPORT allocation fault");
-	result("C04 signal interruption", 0, "no in-flight interruption observed");
+	run_case("C04 SIGKILL interrupts IMPORT after page-table installation starts", signal_during_import, true,
+		 "did not observe EINTR at a killed IMPORT exit with page-table growth");
 	run_case("C06 shared mapping is rejected without data in the destination", shared_mapping, true, NULL);
 	run_case("C06 real THP mapping is rejected without data in the destination", thp_rejection, true,
 		 "could not establish a THP mapping in this kernel");
