@@ -68,6 +68,7 @@ enum command {
 	IMPORT_BAD_POINTER,
 	IMPORT_FAULT,
 	CHECK_EMPTY,
+	CHECK_PLACEHOLDER,
 	PIN_OWN_PAGE,
 	UNPIN_OWN_PAGE,
 	CHECK_SHARING,
@@ -493,7 +494,7 @@ static int pin_failure(struct peer peers[2])
 		return -KSFT_SKIP;
 	}
 	return reply.error ?: import_from(&peers[1], &peers[0], IMPORT, 0, EBUSY) ?:
-	       action(&peers[1], CHECK_EMPTY, 0, 0) ?:
+	       action(&peers[1], CHECK_PLACEHOLDER, 0, 0) ?:
 	       read_byte(&peers[0], 0, 0, source_bytes[0]) ?:
 	       read_byte(&peers[0], 0, 3, source_bytes[3]) ?:
 	       action(&peers[0], UNPIN_OWN_PAGE, 0, 0) ?:
@@ -523,7 +524,7 @@ static int allocation_failure(struct peer peers[2])
 			printf("# IMPORT returned ENOMEM at scoped fail-nth %u\n", nth);
 			return read_byte(&peers[0], 0, 0, source_bytes[0]) ?:
 			       read_byte(&peers[0], 0, 3, source_bytes[3]) ?:
-			       action(&peers[1], CHECK_EMPTY, 0, 0) ?:
+			       action(&peers[1], CHECK_PLACEHOLDER, 0, 0) ?:
 			       import_from(&peers[1], &peers[0], IMPORT, 0, 0) ?:
 			       read_byte(&peers[1], 0, 0, source_bytes[0]) ?:
 			       read_byte(&peers[1], 0, 3, source_bytes[3]);
@@ -749,12 +750,10 @@ close_control:
 	return reply;
 }
 
-static int check_empty(uintptr_t address, size_t length)
+static int check_placeholder(uintptr_t address, size_t length)
 {
-	volatile const unsigned char *map = (void *)address;
 	FILE *maps = fopen("/proc/self/maps", "re");
 	char line[320], protections[5];
-	size_t i;
 	int error = ENODATA;
 
 	if (!maps)
@@ -768,6 +767,15 @@ static int check_empty(uintptr_t address, size_t length)
 		break;
 	}
 	fclose(maps);
+	return error;
+}
+
+static int check_empty(uintptr_t address, size_t length)
+{
+	volatile const unsigned char *map = (void *)address;
+	int error = check_placeholder(address, length);
+	size_t i;
+
 	if (error)
 		return error;
 	if (mprotect((void *)address, length, PROT_READ))
@@ -867,6 +875,9 @@ static int peer_main(int socket)
 			reply.error = do_import(request, sibling);
 			break;
 		}
+		case CHECK_PLACEHOLDER:
+			reply.error = check_placeholder(address, length);
+			break;
 		case CHECK_EMPTY:
 			reply.error = check_empty(address, length);
 			break;
