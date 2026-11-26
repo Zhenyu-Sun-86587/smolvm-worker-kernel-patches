@@ -12,7 +12,7 @@ Run in the disposable candidate guest with genuine sysfs, procfs and a
 working `/dev/kvm`. `smolvm-cow-kvm --smoke` checks `KVM_GET_API_VERSION`,
 creates a VM and vCPU, and verifies a Guest store and load via `KVM_RUN`.
 It can run on a kernel without the CoW ABI. The full run returns 0 when
-all five TAP cases pass, 1 on failure, and 4 when KVM or the ABI is absent.
+all six TAP cases pass, 1 on failure, and 4 when KVM or the ABI is absent.
 
 The full run discovers the CoW ABI from sysfs and checks QUERY before
 IMPORT. Each peer execs the test binary. The controller holds each donor
@@ -32,6 +32,11 @@ slot and writable data slot. The payload reports a byte via a checked
 - The lifetime case checks a userspace device thread's write to a
   still-shared page, a cold read after the source VM closes and exits,
   and independent writes after a further import into a grandchild.
+- The read-only anchor exit case imports into two peers and reaps the
+  anchor before either Guest runs. Both Guests first load the original
+  byte. Each Guest writes its own value and the other Guest's value
+  persists. After the first writer closes its VM and exits, the survivor
+  reads its own value and writes a new one.
 
 TAP diagnostics report exec PIDs, VM and vCPU lifetimes, mapped
 addresses, and observed and expected values. Peer requests and reaping
@@ -48,4 +53,4 @@ donor's first store, `1 -> 0` in the importer, and `0 -> 1` on the
 donor's next store. The donor's VM and memslot stay open throughout.
 The harness clears the instance and prints only the verified permissions.
 A missing witness fails the live donor case and leaves the TAP plan at
-five tests. The trace setting has no effect on `--smoke`.
+six tests. The trace setting has no effect on `--smoke`.

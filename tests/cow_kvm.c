@@ -804,6 +804,42 @@ static int lineage_case(void)
 	return error ?: grandchild_cleanup ?: child_cleanup ?: source_cleanup;
 }
 
+static int readonly_exit_case(void)
+{
+	const unsigned int page = 1, original = 0xd1;
+	struct peer anchor = new_peer("exit-anchor"), writer = new_peer("exit-writer");
+	struct peer survivor = new_peer("exit-survivor");
+	int error = spawn_peer(&anchor, -1) ?: control(&anchor, PREPARE_RAM, "map RAM") ?:
+		    check_byte(&anchor, DEVICE_WRITE, page, original) ?:
+		    control(&anchor, PROTECT_RO, "protect anchor read-only") ?:
+		    control(&anchor, CHECK_RO, "check anchor read-only") ?:
+		    spawn_peer(&writer, anchor.pidfd) ?: import_from(&anchor, &writer) ?:
+		    control(&writer, CHECK_RO, "check imported read-only range") ?:
+		    spawn_peer(&survivor, anchor.pidfd) ?: import_from(&anchor, &survivor) ?:
+		    control(&survivor, CHECK_RO, "check imported read-only range");
+
+	error = error ?: control(&writer, PROTECT_RW, "make imported memory writable") ?:
+		control(&writer, CREATE_VM, "create VM") ?:
+		control(&survivor, PROTECT_RW, "make imported memory writable") ?:
+		control(&survivor, CREATE_VM, "create VM");
+	/* Reap the anchor before either vCPU's first run. */
+	error = error ?: stop_peer(&anchor, true) ?:
+		check_byte(&writer, GUEST_READ, page, original) ?:
+		check_byte(&survivor, GUEST_READ, page, original) ?:
+		check_byte(&writer, GUEST_WRITE, page, 0xd2) ?:
+		check_byte(&survivor, GUEST_READ, page, original) ?:
+		check_byte(&survivor, GUEST_WRITE, page, 0xd3) ?:
+		check_byte(&writer, GUEST_READ, page, 0xd2);
+	error = error ?: stop_peer(&writer, true) ?:
+		check_byte(&survivor, GUEST_READ, page, 0xd3) ?:
+		check_byte(&survivor, GUEST_WRITE, page, 0xd4);
+	int survivor_cleanup = stop_peer(&survivor, !error);
+	int writer_cleanup = stop_peer(&writer, !error);
+	int anchor_cleanup = stop_peer(&anchor, !error);
+
+	return error ?: survivor_cleanup ?: writer_cleanup ?: anchor_cleanup;
+}
+
 static void tap(const char *name, int error, const char *skip)
 {
 	printf("%s %u - %s", error ? "not ok" : "ok", ++tap_count, name);
@@ -832,6 +868,7 @@ int main(int argc, char **argv)
 	static const char *const live_name = "live donor keeps its VM and writable memslot across isolated Guest writes";
 	static const char *const readonly_name = "read-only anchor and second reader preserve data after child KVM write";
 	static const char *const lineage_name = "device-thread store, source exit and grandchild import preserve isolation";
+	static const char *const readonly_exit_name = "read-only anchor exit preserves both cold Guest imports and independent writes";
 	struct smolvm_cow_query_v1 query;
 	const char *skip = NULL;
 	long nr;
@@ -887,6 +924,7 @@ int main(int argc, char **argv)
 	tap(live_name, skip ? 0 : live_case(), skip);
 	tap(readonly_name, skip ? 0 : readonly_case(), skip);
 	tap(lineage_name, skip ? 0 : lineage_case(), skip);
+	tap(readonly_exit_name, skip ? 0 : readonly_exit_case(), skip);
 	printf("1..%u\n", tap_count);
 	return tap_failed ? 1 : skip ? KSFT_SKIP : 0;
 }

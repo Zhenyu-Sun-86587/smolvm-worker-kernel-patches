@@ -20,12 +20,13 @@ awk -v mode="$mode" '
             required["C06 extended PTE-mapped mTHP"] = 0
             required["C06 extended shared reclaim"] = 0
         } else {
-            expected = 5
+            expected = 6
             required["KVM smoke creates an independent VM"] = 0
             required["QUERY matches the discovered strict 4 KiB CoW ABI"] = 0
             required["live donor keeps its VM and writable memslot"] = 0
             required["read-only anchor and second reader"] = 0
             required["device-thread store, source exit and grandchild import"] = 0
+            required["read-only anchor exit preserves both cold Guest imports"] = 0
             spte[1] = "# KVM SPTE donor-before-import writable=1"
             spte[2] = "# KVM SPTE during-import writable=0"
             spte[3] = "# KVM SPTE donor-after-import writable=1"
