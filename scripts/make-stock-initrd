@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Prepare a minimal distribution initramfs for a disposable virtio Worker disk.
+set -euo pipefail
+if [[ $# != 3 ]]; then echo "Usage: $0 stock-kernel-release /sbin/init|/sbin/canary-init new-initrd.gz" >&2; exit 2; fi
+release=$1
+next=$2
+dest=$(realpath -m "$3")
+[[ $release =~ ^[a-zA-Z0-9._+-]+$ && ( $next == /sbin/init || $next == /sbin/canary-init ) ]]
+repo=$(cd "$(dirname "$0")/.." && pwd)
+stage=$(mktemp -d "$(dirname "$dest")/.stock-init.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+ram="$stage/ram"
+mkdir -p "$ram"/{bin,dev,modules,newroot}
+install -m755 "${BUSYBOX:-/bin/busybox}" "$ram/bin/busybox"
+ln -s busybox "$ram/bin/sh"
+install -m755 "$repo/tests/canary/stock-init" "$ram/init"
+printf '%s\n' "$next" >"$ram/next-init"
+case $(awk '/^vendor_id/ {print $3; exit}' /proc/cpuinfo) in
+    AuthenticAMD) kvm_driver=kvm_amd ;;
+    GenuineIntel) kvm_driver=kvm_intel ;;
+    *) echo 'Nested x86 KVM unavailable' >&2; exit 1;;
+esac
+for driver in virtio_pci virtio_blk ext4 "$kvm_driver"; do
+    modprobe -S "$release" --show-depends "$driver" >>"$stage/modules"
+done
+while read -r file; do
+    name=$(basename "$file" | sed -E 's/\.(zst|gz|xz)$//')
+    case "$file" in
+        *.zst) zstd -dqfc "$file" ;;
+        *.gz) gzip -dc "$file" ;;
+        *.xz) xz -dc "$file" ;;
+        *.ko) cat "$file" ;;
+        *) exit 1 ;;
+    esac >"$ram/modules/$name"
+    echo "$name" >>"$ram/modules/order"
+done < <(awk '$1=="insmod" && !seen[$2]++ {print $2}' "$stage/modules")
+(cd "$ram" && find . -print0 | sort -z | cpio --null -o --quiet -H newc --owner=0:0) | gzip -n >"$stage/initrd"
+ln -- "$stage/initrd" "$dest"

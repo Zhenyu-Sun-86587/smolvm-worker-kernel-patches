@@ -68,3 +68,9 @@ The extended candidate passed 23 memory cases on each of two TCG boots and 5 Gue
 With the read-only anchor exit case added, all six KVM tests passed on each of two nested AMD KVM boots. Both Guests first accessed the imported page after the anchor exited, then wrote independently. The surviving Guest kept reading and writing after the first writer exited. [Read-only anchor exit acceptance record](evidence/anchor-exit-2026-11-26/README.md)
 
 VMM held capture, full CPU, device and disk restore, anchor lifecycle, performance and Worker rollback have separate acceptance criteria.
+
+## Disk-bootable Worker canary
+
+The `canary` profile adds built-in ext4, virtio storage, networking and cgroup support to the instrumented Worker test kernel. Build the same pinned source with `scripts/build-kernel <prepared-tree> <build-dir> canary`, then run `scripts/package-canary-deb <prepared-tree> <build-dir> <new-package.deb>`. The Debian package contains versioned files under /boot and an ABI, license, config and patch manifest under /usr/lib/smolvm-kernel. Boot selection stays with the operator.
+
+On a dedicated x86 lab host, `scripts/run-canary-rollback <canary.deb> <distribution-bzImage> <distribution-release> <static-cow-kvm> <static-worker-vmm> <new-output-dir>` installs the package into a scratch ext4 filesystem, boots the canary once via GRUB and then boots the distribution kernel from that disk. Supply matching stock modules, GRUB PC tooling, genisoimage, a static BusyBox, and QEMU with nested KVM. The final two arguments before the output directory are the standalone KVM selftest and the paired libkrun Worker harness with its cross-UID mode. [Serial logs and input hashes](evidence/canary-2026-11-27/README.md)

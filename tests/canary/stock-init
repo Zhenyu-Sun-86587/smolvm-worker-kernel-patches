@@ -1,0 +1,15 @@
+#!/bin/sh
+# Only the distribution drivers needed to reach the virtio disk and use nested KVM.
+set -eu
+bb=/bin/busybox
+$bb mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+while read -r module; do $bb insmod "/modules/$module"; done </modules/order
+i=0
+while [ ! -b /dev/vda ]; do
+    [ "$i" -lt 10 ]; i=$((i + 1)); $bb sleep 1
+done
+$bb mount -t ext4 -o rw /dev/vda /newroot
+$bb mount -o move /dev /newroot/dev
+read -r next </next-init
+exec $bb switch_root /newroot "$next"

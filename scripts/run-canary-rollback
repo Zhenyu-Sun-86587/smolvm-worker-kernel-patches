@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Boot the installed lab .deb once via GRUB and let GRUB select the stock entry on the next boot.
+set -euo pipefail
+if [[ $# != 6 ]]; then
+    echo "Usage: $0 canary.deb stock-bzImage stock-release static-cow-kvm static-worker-vmm new-output-dir" >&2
+    exit 2
+fi
+repo=$(cd "$(dirname "$0")/.." && pwd)
+deb=$(realpath -e "$1")
+stock=$(realpath -e "$2")
+release=$3
+[[ $release =~ ^[a-zA-Z0-9._+-]+$ ]]
+kvm=$(realpath -e "$4")
+vmm=$(realpath -e "$5")
+out=$(realpath -m "$6")
+mkdir "$out"
+stage=$(mktemp -d "$out/.boot.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+root="$stage/disk"
+mkdir -p "$root"/{boot/grub,bin,sbin,lab,dev,proc,sys,tmp,var/lib/dpkg/updates} "$stage/iso"
+touch "$root/var/lib/dpkg/status"
+dpkg --root="$root" --log="$stage/dpkg.log" --force-not-root --install "$deb"
+canary=$(cat "$root"/usr/lib/smolvm-kernel/*/kernel.release)
+[[ $canary == 6.18.65-smolvm-cow-canary ]]
+install -m755 "${BUSYBOX:-/bin/busybox}" "$root/bin/busybox"
+ln -s busybox "$root/bin/sh"
+ln -s busybox "$root/bin/cat"
+install -m755 "$repo/tests/canary/init" "$root/sbin/canary-init"
+install -m755 "$kvm" "$root/lab/cow-kvm"
+install -m755 "$vmm" "$root/lab/worker-vmm"
+install -m644 "$stock" "$root/boot/stock"
+printf '%s\n' "$release" >"$root/lab/stock.release"
+printf '%s\n' "$canary" >"$root/lab/canary.release"
+"$repo/scripts/make-stock-initrd" "$release" /sbin/canary-init "$root/boot/stock-initrd"
+cat >"$root/boot/grub/canary-menu.cfg" <<MENU
+set timeout=0
+set default=stock
+load_env -f (\$root)/boot/grub/grubenv
+if [ "\$next_entry" = "canary" ]; then
+    set next_entry=
+    save_env -f (\$root)/boot/grub/grubenv next_entry
+    set default=canary
+fi
+menuentry 'Worker canary' --id canary {
+    linux /boot/vmlinuz-$canary root=/dev/vda rw rootwait init=/sbin/canary-init console=ttyS0,115200 panic=-1 oops=panic smolvm_boot=canary
+}
+menuentry 'Distribution kernel' --id stock {
+    linux /boot/stock root=/dev/vda rw console=ttyS0,115200 panic=-1 oops=panic smolvm_boot=stock
+    initrd /boot/stock-initrd
+}
+MENU
+grub-script-check "$root/boot/grub/canary-menu.cfg"
+grub-editenv "$root/boot/grub/grubenv" create
+grub-editenv "$root/boot/grub/grubenv" set next_entry=canary
+truncate -s 256M "$stage/worker.ext4"
+mkfs.ext4 -q -F -d "$root" "$stage/worker.ext4"
+mods="biosdisk iso9660 ext2 normal linux search search_fs_file serial configfile loadenv test echo"
+grub-mkstandalone -O i386-pc-eltorito -d "${GRUB_PC_DIR:-/usr/lib/grub/i386-pc}" \
+    --install-modules="$mods" --modules="$mods" --fonts="" --locales="" --themes="" \
+    -o "$stage/iso/grub.img" "boot/grub/grub.cfg=$repo/tests/canary/grub.cfg"
+"${MKISOFS:-genisoimage}" -quiet -o "$stage/grub.iso" -b grub.img -no-emul-boot -boot-load-size 4 -boot-info-table "$stage/iso"
+extra=()
+if [[ -n ${QEMU_BIOS:-} ]]; then extra+=(-bios "$QEMU_BIOS"); fi
+if [[ -n ${QEMU_DATA:-} ]]; then extra+=(-L "$QEMU_DATA"); fi
+sha256sum "$deb" "$stock" "$kvm" "$vmm" >"$out/inputs.sha256"
+for boot in canary stock; do
+    timeout -k 5 "${BOOT_TIMEOUT:-120}" "${QEMU:-qemu-system-x86_64}" \
+        -no-user-config -machine pc,accel=kvm -cpu host -smp 2 -m 768 -nodefaults \
+        -display none -monitor none -serial stdio -no-reboot "${extra[@]}" \
+        -drive "file=$stage/worker.ext4,format=raw,if=virtio" \
+        -drive "file=$stage/grub.iso,format=raw,media=cdrom,readonly=on" -boot order=d \
+        -netdev user,id=lab,restrict=on -device virtio-net-pci,netdev=lab,romfile= >"$out/$boot.serial" 2>&1 || {
+        tail -40 "$out/$boot.serial" >&2; exit 1;
+    }
+    expected=$canary
+    [[ $boot != stock ]] || expected=$release
+    tr -d '\r' <"$out/$boot.serial" >"$stage/serial"
+    grep -Fxq "SMOLVM_DISK_BOOT_PASS=$expected" "$stage/serial"
+    grep -Fxq 'SMOLVM_DISK_BOOT_EXIT=0' "$stage/serial"
+    grep -q 'reboot: Power down$' "$stage/serial"
+    echo "$boot GRUB boot passed on $expected"
+done

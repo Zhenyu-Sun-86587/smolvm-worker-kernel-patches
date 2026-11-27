@@ -78,9 +78,9 @@ tar -xzf smolvm-kernel-extended.tar.gz
 (cd smolvm-kernel-extended && sha256sum -c SHA256SUMS)
 ```
 
-## 下一项独立工作
+## 只读源退出与候选 Worker
 
-建议先扩展只读 anchor 的双子进程用例。anchor 是给两个子进程提供导入页的只读源进程。现有 `readonly_case()` 在两个子进程读写期间一直保留它。可复用同一套进程和 Guest 指令，让两个子进程先导入，再让 anchor 退出。验收时要求两个 Guest 都能首次读到源退出前写入的冷页哨兵值，一方私写后另一方仍读到原值，写入方退出后存活方仍能读写。实现后在 KVM 运行器登记新增 TAP 项，用对应提交的运行器和测试程序复验并保存串口。[KVM 自测源码](tests/cow_kvm.c) · [运行器](scripts/run-extended)
+双 Guest 冷读已通过。两个子进程均在只读源退出后首次读到同一原值，交错写入得到各自的值，先写的子进程退出后另一台 Guest 仍能读写。该用例为 KVM TAP 第 6 项。在可从磁盘启动的 canary 内核上再次执行了这 6 项和 23 项 MM 测试。独立发行版内核的 GRUB 回退也在同盘启动实测中通过。[最初的冷读证据](evidence/anchor-exit-2026-11-26/README.md) · [canary 复验](evidence/canary-2026-11-27/README.md)
 
 修改内核补丁时，可用本机的 `$w/kernel-k1-build/linux-6.18.65.tar.xz`，用 `scripts/prepare-kernel` 准备新源码目录，再以 `extended` 配置在空输出目录构建。用户态先通过真实 sysfs 发现 `smolvm_cow_v1`、系统调用编号和 UAPI 摘要，再发 QUERY/IMPORT。常规内核上的预期退出码为 4。[从源码构建](README.md) · [ABI 补丁](patches/0001-smolvm-cow-uapi.patch) · [MM 补丁](patches/0002-smolvm-cow-mm.patch)
 
@@ -88,4 +88,4 @@ tar -xzf smolvm-kernel-extended.tar.gz
 
 NUMA 迁移前后的页位置和隔离已有实测，IMPORT 恰遇在途迁移页表项时的拒绝仅经源码核对。现有 KVM 硬件证据来自 AMD，Intel EPT 需要相应机器复验。
 
-完整产品 Fork 涉及在同一时点捕获源 VM、恢复 CPU、设备和磁盘状态，以及处理身份和持久生命周期。这部分留待用户恢复 smolvm/libkrun 集成时接续。
+完整产品 Fork 涉及在同一时点捕获源 VM、恢复 CPU、设备和磁盘状态，以及处理身份和持久生命周期。这些检查由独立的 smolvm、libkrun 和平台集成候选跟踪。

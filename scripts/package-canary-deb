@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Package the built-in-driver lab kernel without maintainer hooks or boot selection.
+set -euo pipefail
+umask 022
+if [[ $# != 3 ]]; then
+    echo "Usage: $0 prepared-kernel-tree canary-build-directory new-package.deb" >&2
+    exit 2
+fi
+repo=$(cd "$(dirname "$0")/.." && pwd)
+dest=$(realpath -m "$3")
+mkdir -p "$(dirname "$dest")"
+stage=$(mktemp -d "$(dirname "$dest")/.canary-deb.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+"$repo/scripts/package-kernel" canary "$1" "$2" "$stage/bundle.tar.gz"
+tar -xzf "$stage/bundle.tar.gz" -C "$stage"
+bundle="$stage/smolvm-kernel-canary"
+(cd "$bundle" && sha256sum --quiet -c SHA256SUMS)
+release=$(cat "$bundle/kernel.release")
+root="$stage/pkg"
+metadata="$root/usr/lib/smolvm-kernel/$release"
+mkdir -p "$root"/{boot,DEBIAN} "$metadata"
+cp -a "$bundle/." "$metadata/"
+mv "$metadata/boot/bzImage" "$root/boot/vmlinuz-$release"
+mv "$metadata/boot/config" "$root/boot/config-$release"
+ln -s "../../../../../boot/vmlinuz-$release" "$metadata/boot/bzImage"
+ln -s "../../../../../boot/config-$release" "$metadata/boot/config"
+(cd "$metadata" && sha256sum --quiet -c SHA256SUMS)
+sha=$(sha256sum < "$stage/bundle.tar.gz")
+cat >"$root/DEBIAN/control" <<CONTROL
+Package: smolvm-worker-kernel-canary
+Version: ${release%%-*}-1+canary.${sha:0:12}
+Section: kernel
+Priority: optional
+Architecture: amd64
+Maintainer: smolvm Worker maintainers
+Description: x86-64 kernel for a dedicated smolvm CoW canary Worker
+ Includes the versioned image, resolved config, Linux base, ABI and patch set.
+ The operator selects the boot entry after checking the target Worker.
+CONTROL
+export SOURCE_DATE_EPOCH=1795392000
+dpkg-deb --root-owner-group --build "$root" "$stage/canary.deb"
+ln -- "$stage/canary.deb" "$dest"

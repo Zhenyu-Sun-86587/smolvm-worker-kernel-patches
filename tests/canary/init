@@ -1,0 +1,49 @@
+#!/bin/sh
+# PID 1 on the scratch ext4 disk, shared by both GRUB boots.
+export PATH=/bin:/sbin
+bb=/bin/busybox
+$bb mount -t devtmpfs devtmpfs /dev 2>/dev/null || [ -c /dev/console ] || exit 1
+exec </dev/console >/dev/console 2>&1
+$bb mount -t proc proc /proc && $bb mount -t sysfs sysfs /sys || exit 1
+(
+    set -eu
+    $bb awk '$2 == "/" && $3 == "ext4" {found=1} END {exit !found}' /proc/mounts
+    $bb mount -t tmpfs tmpfs /tmp
+    release=$($bb uname -r)
+    case " $($bb cat /proc/cmdline) " in
+        *" smolvm_boot=canary "*)
+            expected=$($bb cat /lab/canary.release)
+            [ "$release" = "$expected" ]
+            meta=/usr/lib/smolvm-kernel/$release
+            $bb cmp "$meta/abi" /sys/kernel/smolvm_cow/abi
+            (cd "$meta" && $bb sha256sum -c SHA256SUMS)
+            $bb mount -t cgroup2 none /sys/fs/cgroup
+            for controller in cpu memory pids; do
+                $bb grep -qw "$controller" /sys/fs/cgroup/cgroup.controllers
+            done
+            [ -c /dev/net/tun ]
+            [ -c /dev/vhost-vsock ]
+            $bb ip link set eth0 up
+            $bb ip link add cowleft type veth
+            $bb ip link del cowleft
+            $bb chgrp 20103 /dev/kvm && $bb chmod 0660 /dev/kvm
+            /lab/worker-vmm --cross-uid
+            $bb cat /proc/sys/kernel/random/boot_id >/lab/canary.boot-id
+            ;;
+        *" smolvm_boot=stock "*)
+            expected=$($bb cat /lab/stock.release)
+            [ "$release" = "$expected" ]
+            [ ! -e /sys/kernel/smolvm_cow/abi ]
+            [ -s /lab/canary.boot-id ]
+            [ "$($bb cat /lab/canary.boot-id)" != "$($bb cat /proc/sys/kernel/random/boot_id)" ]
+            /lab/cow-kvm --smoke
+            ;;
+        *) exit 1;;
+    esac
+    [ "$($bb cat /proc/sys/kernel/tainted)" = 0 ]
+    $bb sync
+    echo "SMOLVM_DISK_BOOT_PASS=$release"
+)
+rc=$?
+echo "SMOLVM_DISK_BOOT_EXIT=$rc"
+/bin/busybox poweroff -f
