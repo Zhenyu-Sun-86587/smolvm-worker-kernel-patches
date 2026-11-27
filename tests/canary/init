@@ -27,6 +27,8 @@ $bb mount -t proc proc /proc && $bb mount -t sysfs sysfs /sys || exit 1
             rules=$($bb ip -4 rule show)
             echo "$rules" | $bb grep -q 'from all lookup local'
             echo "$rules" | $bb grep -q 'from all lookup main'
+            $bb mount -t securityfs none /sys/kernel/security
+            $bb tr ',' '\n' </sys/kernel/security/lsm | $bb grep -qx landlock
             $bb ip link add cowleft type veth
             $bb ip link del cowleft
             $bb chgrp 20103 /dev/kvm && $bb chmod 0660 /dev/kvm
