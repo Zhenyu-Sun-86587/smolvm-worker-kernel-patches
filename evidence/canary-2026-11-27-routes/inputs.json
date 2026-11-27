@@ -1,0 +1,17 @@
+{
+  "linux_base": "4700e3adf3b24b39dd4929e9c6d62811ba3ccea8",
+  "config_source": "59293708624847e02d61a6f33f7d52260f4cd5d0",
+  "sha256": {
+    "canary-v3.deb": "4139aaafc7a9336288c1a3fdca14440e4a5a753813db2ca121ef5e7587af8261",
+    "repeat-v3.deb": "4139aaafc7a9336288c1a3fdca14440e4a5a753813db2ca121ef5e7587af8261",
+    "bzImage-v3": "b34238e80b33ba20dd23c8ddb8db88d10baad718662b599bf51dbc511de0d85f",
+    "config-v3": "d20853c17d4bc8268f348c6bbf33edfa54aa91edcacf0bbaee5ce5d50d31dad9"
+  },
+  "disk_boot_inputs": [
+    "4139aaafc7a9336288c1a3fdca14440e4a5a753813db2ca121ef5e7587af8261  canary-v3.deb",
+    "fc6f2a37b8dafff46ac1ff66361503b1f6eeab0e2df680447299235b7d6453be  vmlinuz-stock",
+    "eefcfeaae4492d76cbff50df78f0273fed5a6a79516b40d1e06ac958867558ba  cow-kvm",
+    "524e08696ac0e7a0223507438e98fc10d8171e4e9021ebdf91b8e32ac294e534  worker-vmm"
+  ],
+  "paired_vmm_sha256": "59298215e31520c6f0805226fbf827162103f4c7fe9a6a24767203beee861c46"
+}
