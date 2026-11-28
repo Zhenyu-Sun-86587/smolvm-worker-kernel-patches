@@ -1,0 +1,313 @@
+From fe4eb8e58f01462305e321839a250ee175ff0641 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 26 Nov 2026 19:46:54 +0800
+Subject: [PATCH] x86: add native smolvm CoW import ABI and sysfs discovery
+
+Reserve a downstream-only syscall entry for the Worker kernel. Bind
+discovery to the generated native table and to the SHA-256 of the
+published UAPI so a client can refuse an unknown kernel before calling.
+
+Dispatch only the exact v1 query and import structures. The ABI
+rejects unknown flags and leaves authorization and strict anonymous
+CoW enforcement to the MM implementation.
+---
+ .../ABI/testing/sysfs-kernel-smolvm-cow       |  18 ++++
+ arch/x86/entry/syscalls/syscall_64.tbl        |   3 +
+ include/linux/smolvm_cow.h                    |   9 ++
+ include/linux/syscalls.h                      |   1 +
+ include/uapi/linux/smolvm_cow.h               |  47 ++++++++
+ init/Kconfig                                  |  12 +++
+ kernel/Makefile                               |  15 +++
+ kernel/smolvm_cow.c                           | 100 ++++++++++++++++++
+ kernel/sys_ni.c                               |   1 +
+ 9 files changed, 206 insertions(+)
+ create mode 100644 Documentation/ABI/testing/sysfs-kernel-smolvm-cow
+ create mode 100644 include/linux/smolvm_cow.h
+ create mode 100644 include/uapi/linux/smolvm_cow.h
+ create mode 100644 kernel/smolvm_cow.c
+
+diff --git a/Documentation/ABI/testing/sysfs-kernel-smolvm-cow b/Documentation/ABI/testing/sysfs-kernel-smolvm-cow
+new file mode 100644
+index 0000000..dbc1bce
+--- /dev/null
++++ b/Documentation/ABI/testing/sysfs-kernel-smolvm-cow
+@@ -0,0 +1,18 @@
++What:		/sys/kernel/smolvm_cow/abi
++Description:
++		Read-only discovery record for the downstream native x86-64
++		smolvm_cow system call. The file is exposed only when
++		CONFIG_SMOLVM_COW_IMPORT is enabled. The record contains the
++		following newline-terminated assignments:
++
++		  abi_id=smolvm_cow_v1
++		  syscall_nr=<decimal native x86-64 syscall number>
++		  layout_sha256=<lowercase SHA-256 of the exact source UAPI header>
++
++		The system call number comes from the generated x86-64 table.
++		User space should verify the sysfs mount and compare the ABI ID,
++		number, and digest against the selected kernel bundle before
++		calling QUERY. The digest corresponds to the original bytes of
++		include/uapi/linux/smolvm_cow.h, before headers_install.
++		A missing or mismatched record must be treated as unsupported.
++		IA32 and x32 cannot use the syscall.
+diff --git a/arch/x86/entry/syscalls/syscall_64.tbl b/arch/x86/entry/syscalls/syscall_64.tbl
+index ced2a1d..dc6fa30 100644
+--- a/arch/x86/entry/syscalls/syscall_64.tbl
++++ b/arch/x86/entry/syscalls/syscall_64.tbl
+@@ -395,6 +395,9 @@
+ 468	common	file_getattr		sys_file_getattr
+ 469	common	file_setattr		sys_file_setattr
+ 
++# Downstream smolvm Worker ABI. Keep this native-only.
++500	64	smolvm_cow		sys_smolvm_cow
++
+ #
+ # Due to a historical design error, certain syscalls are numbered differently
+ # in x32 as compared to native x86_64.  These syscalls have numbers 512-547.
+diff --git a/include/linux/smolvm_cow.h b/include/linux/smolvm_cow.h
+new file mode 100644
+index 0000000..5b79c19
+--- /dev/null
++++ b/include/linux/smolvm_cow.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_SMOLVM_COW_H
++#define _LINUX_SMOLVM_COW_H
++
++#include <uapi/linux/smolvm_cow.h>
++
++int smolvm_cow_import(int pidfd, unsigned long addr, unsigned long len);
++
++#endif /* _LINUX_SMOLVM_COW_H */
+diff --git a/include/linux/syscalls.h b/include/linux/syscalls.h
+index a3e3c8f..0105e87 100644
+--- a/include/linux/syscalls.h
++++ b/include/linux/syscalls.h
+@@ -842,6 +842,7 @@ asmlinkage long sys_madvise(unsigned long start, size_t len, int behavior);
+ asmlinkage long sys_process_madvise(int pidfd, const struct iovec __user *vec,
+ 			size_t vlen, int behavior, unsigned int flags);
+ asmlinkage long sys_process_mrelease(int pidfd, unsigned int flags);
++asmlinkage long sys_smolvm_cow(unsigned int op, void __user *arg, size_t size);
+ asmlinkage long sys_remap_file_pages(unsigned long start, unsigned long size,
+ 			unsigned long prot, unsigned long pgoff,
+ 			unsigned long flags);
+diff --git a/include/uapi/linux/smolvm_cow.h b/include/uapi/linux/smolvm_cow.h
+new file mode 100644
+index 0000000..387f14d
+--- /dev/null
++++ b/include/uapi/linux/smolvm_cow.h
+@@ -0,0 +1,47 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef _UAPI_LINUX_SMOLVM_COW_H
++#define _UAPI_LINUX_SMOLVM_COW_H
++
++#include <linux/types.h>
++
++#define SMOLVM_COW_ABI_ID "smolvm_cow_v1"
++#define SMOLVM_COW_ABI_VERSION 1U
++
++#define SMOLVM_COW_OP_QUERY 0U
++#define SMOLVM_COW_OP_IMPORT 1U
++
++#define SMOLVM_COW_FEAT_STRICT_NO_COPY (1U << 0)
++#define SMOLVM_COW_FEAT_ANON_4K        (1U << 1)
++
++/*
++ * Both operations take the exact sizeof their respective v1 object.
++ *
++ * QUERY writes this object and returns 0. The kernel zeroes reserved fields.
++ * The features describe the ABI, not the suitability of any particular VMA.
++ */
++struct smolvm_cow_query_v1 {
++	__u32 abi_version;
++	__u32 features;
++	__u32 import_size;
++	__u32 page_size;
++	__u64 reserved[4];
++};
++
++/*
++ * IMPORT targets the caller's mm and uses the same page-aligned user address
++ * in the source process and destination. The source process must stay held
++ * throughout the import. Userspace must hold it before making this call.
++ *
++ * v1 never copies RAM data during import. Flags and reserved fields must be
++ * zero. An ineligible mapping or page fails the operation. Success returns 0
++ * without an output copy to userspace.
++ */
++struct smolvm_cow_import_args_v1 {
++	__s32 src_pidfd;
++	__u32 flags;
++	__u64 addr;
++	__u64 len;
++	__u64 reserved[4];
++};
++
++#endif /* _UAPI_LINUX_SMOLVM_COW_H */
+diff --git a/init/Kconfig b/init/Kconfig
+index 1858e55..da9d5c8 100644
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -1885,6 +1885,18 @@ config ADVISE_SYSCALLS
+ 	  applications use these syscalls, you can disable this option to save
+ 	  space.
+ 
++config SMOLVM_COW_IMPORT
++	bool "smolvm Worker anonymous memory CoW import"
++	depends on X86_64 && MMU && SYSFS
++	default n
++	help
++	  Enable the downstream native x86-64 smolvm_cow syscall for
++	  importing a single anonymous memory range from a held process.
++	  Import uses ptrace authorization and does not copy RAM data.
++	  This is intended for a dedicated smolvm Worker kernel.
++
++	  If unsure, say N.
++
+ config MEMBARRIER
+ 	bool "Enable membarrier() system call" if EXPERT
+ 	default y
+diff --git a/kernel/Makefile b/kernel/Makefile
+index 2cf7909..5b622cd 100644
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -15,6 +15,21 @@ obj-y     = fork.o exec_domain.o panic.o \
+ obj-$(CONFIG_MULTIUSER) += groups.o
+ obj-$(CONFIG_VHOST_TASK) += vhost_task.o
+ 
++obj-$(CONFIG_SMOLVM_COW_IMPORT) += smolvm_cow.o
++
++CFLAGS_smolvm_cow.o += -I$(obj)
++
++targets += smolvm_cow_abi.h
++$(obj)/smolvm_cow.o: $(obj)/smolvm_cow_abi.h
++
++define filechk_smolvm_cow_abi
++	hash=$$(sha256sum "$<"); \
++	printf '%s "%s"\n' '#define SMOLVM_COW_LAYOUT_SHA256' "$${hash%% *}"
++endef
++
++$(obj)/smolvm_cow_abi.h: $(srctree)/include/uapi/linux/smolvm_cow.h FORCE
++	$(call filechk,smolvm_cow_abi)
++
+ ifdef CONFIG_FUNCTION_TRACER
+ # Do not trace internal ftrace files
+ CFLAGS_REMOVE_irq_work.o = $(CC_FLAGS_FTRACE)
+diff --git a/kernel/smolvm_cow.c b/kernel/smolvm_cow.c
+new file mode 100644
+index 0000000..3791f6f
+--- /dev/null
++++ b/kernel/smolvm_cow.c
+@@ -0,0 +1,100 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/build_bug.h>
++#include <linux/compat.h>
++#include <linux/init.h>
++#include <linux/kobject.h>
++#include <linux/mm.h>
++#include <linux/overflow.h>
++#include <linux/smolvm_cow.h>
++#include <linux/string.h>
++#include <linux/syscalls.h>
++#include <linux/thread_info.h>
++#include <linux/uaccess.h>
++#include <asm/unistd.h>
++
++#include "smolvm_cow_abi.h"
++
++static_assert(sizeof(struct smolvm_cow_query_v1) == 48);
++static_assert(sizeof(struct smolvm_cow_import_args_v1) == 56);
++
++static long smolvm_cow_query(void __user *arg, size_t size)
++{
++	const struct smolvm_cow_query_v1 result = {
++		.abi_version = SMOLVM_COW_ABI_VERSION,
++		.features = SMOLVM_COW_FEAT_STRICT_NO_COPY |
++			    SMOLVM_COW_FEAT_ANON_4K,
++		.import_size = sizeof(struct smolvm_cow_import_args_v1),
++		.page_size = PAGE_SIZE,
++	};
++
++	if (size != sizeof(result))
++		return size < sizeof(result) ? -EINVAL : -E2BIG;
++	if (copy_to_user(arg, &result, sizeof(result)))
++		return -EFAULT;
++	return 0;
++}
++
++static long smolvm_cow_do_import(const void __user *arg, size_t size)
++{
++	struct smolvm_cow_import_args_v1 args;
++	u64 end;
++
++	if (size != sizeof(args))
++		return size < sizeof(args) ? -EINVAL : -E2BIG;
++	if (copy_from_user(&args, arg, sizeof(args)))
++		return -EFAULT;
++	if (args.flags || memchr_inv(args.reserved, 0, sizeof(args.reserved)))
++		return -EINVAL;
++	if (args.src_pidfd < 0)
++		return -EBADF;
++	if (!args.addr || !args.len || !PAGE_ALIGNED(args.addr) ||
++	    !PAGE_ALIGNED(args.len) || check_add_overflow(args.addr, args.len, &end) ||
++	    end > TASK_SIZE)
++		return -EINVAL;
++
++	return smolvm_cow_import(args.src_pidfd, args.addr, args.len);
++}
++
++SYSCALL_DEFINE3(smolvm_cow, unsigned int, op, void __user *, arg, size_t, size)
++{
++	/* A 32-bit address space may issue a native syscall instruction. */
++	if (in_compat_syscall() || test_thread_flag(TIF_ADDR32))
++		return -ENOSYS;
++
++	switch (op) {
++	case SMOLVM_COW_OP_QUERY:
++		return smolvm_cow_query(arg, size);
++	case SMOLVM_COW_OP_IMPORT:
++		return smolvm_cow_do_import(arg, size);
++	default:
++		return -EINVAL;
++	}
++}
++
++static ssize_t abi_show(struct kobject *kobj, struct kobj_attribute *attr,
++			char *buf)
++{
++	return sysfs_emit(buf, "abi_id=%s\nsyscall_nr=%u\nlayout_sha256=%s\n",
++			  SMOLVM_COW_ABI_ID, (unsigned int)__NR_smolvm_cow,
++			  SMOLVM_COW_LAYOUT_SHA256);
++}
++
++static struct kobj_attribute abi_attr = __ATTR_RO(abi);
++
++static struct attribute *smolvm_cow_attrs[] = {
++	&abi_attr.attr,
++	NULL,
++};
++
++static const struct attribute_group smolvm_cow_group = {
++	.name = "smolvm_cow",
++	.attrs = smolvm_cow_attrs,
++};
++
++static int __init smolvm_cow_init(void)
++{
++	if (!kernel_kobj)
++		return -ENODEV;
++	return sysfs_create_group(kernel_kobj, &smolvm_cow_group);
++}
++subsys_initcall(smolvm_cow_init);
+diff --git a/kernel/sys_ni.c b/kernel/sys_ni.c
+index bf5d05c..d719f43 100644
+--- a/kernel/sys_ni.c
++++ b/kernel/sys_ni.c
+@@ -292,6 +292,7 @@ COND_SYSCALL(modify_ldt);
+ COND_SYSCALL(vm86);
+ COND_SYSCALL(kexec_file_load);
+ COND_SYSCALL(map_shadow_stack);
++COND_SYSCALL(smolvm_cow);
+ 
+ /* s390 */
+ COND_SYSCALL(s390_pci_mmio_read);
